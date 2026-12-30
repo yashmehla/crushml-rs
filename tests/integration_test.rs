@@ -123,3 +123,27 @@ fn test_demo_sweep_generates_all_artifacts() {
     assert!(Path::new(&res.report_path).exists());
     assert!(Path::new(&res.results_path).exists());
 }
+
+#[test]
+fn test_best_only_keeps_only_winning_artifact() {
+    let dir = TempDir::new("crushml_best_only");
+    let res = run_crush(&CrushConfig {
+        output_dir: dir.path().to_path_buf(),
+        demo: true,
+        best_only: true,
+        max_cosine_drop: 0.02,
+        ..Default::default()
+    })
+    .unwrap();
+    let best = Path::new(&res.best_artifact_path);
+    assert!(best.exists());
+
+    let artifacts: Vec<PathBuf> = fs::read_dir(&res.output_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("safetensors"))
+        .collect();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0], best);
+}

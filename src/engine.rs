@@ -23,6 +23,7 @@ pub struct CrushConfig {
     pub max_cosine_drop: f64,
     pub demo: bool,
     pub seed: u64,
+    pub best_only: bool,
 }
 
 impl Default for CrushConfig {
@@ -33,6 +34,7 @@ impl Default for CrushConfig {
             max_cosine_drop: 0.015,
             demo: false,
             seed: 42,
+            best_only: false,
         }
     }
 }
@@ -571,6 +573,17 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         .get(&best.variant)
         .cloned()
         .unwrap_or(fp32_path);
+    if config.best_only {
+        for (name, path) in &variant_artifacts {
+            if name != &best.variant {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Failed to remove {}: {e}", path.display())),
+                }
+            }
+        }
+    }
     let best_filename = best_artifact
         .file_name()
         .and_then(|s| s.to_str())

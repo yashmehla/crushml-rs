@@ -33,6 +33,9 @@ enum Commands {
         /// Run a built-in zero-setup quantization benchmark.
         #[arg(long)]
         demo: bool,
+        /// Keep only the winning quantized .safetensors artifact on disk.
+        #[arg(long)]
+        best_only: bool,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -64,6 +67,7 @@ fn main() {
             output,
             max_drop,
             demo,
+            best_only,
             json,
             ui,
             port,
@@ -78,6 +82,7 @@ fn main() {
                 max_cosine_drop: max_drop,
                 demo,
                 seed: 42,
+                best_only,
             };
             let res = match run_crush(&cfg) {
                 Ok(r) => r,
