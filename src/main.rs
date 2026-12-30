@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
-use crushml::engine::{run_crush, CrushConfig};
+use crushml::engine::{format_bytes_kb, format_params, run_crush, CrushConfig};
 use crushml::server::serve_dashboard;
 
 #[derive(Parser)]
@@ -91,13 +91,15 @@ fn main() {
             } else {
                 println!(
                     "crushml ({}) — {} tensors, {} params",
-                    res.backend, res.tensor_count, res.total_params
+                    res.backend,
+                    res.tensor_count,
+                    format_params(res.total_params)
                 );
                 println!(
-                    "{:<14} {:<10} {:>10} {:>8} {:>10} {:>8} {:>9}",
-                    "Variant", "DType", "Size(KB)", "Saved", "CosineSim", "Flips", "p50(ms)"
+                    "{:<14} {:<10} {:>11} {:>8} {:>10} {:>8} {:>9}",
+                    "Variant", "DType", "Size", "Saved", "CosineSim", "Flips", "p50(ms)"
                 );
-                println!("{}", "-".repeat(75));
+                println!("{}", "-".repeat(76));
                 for v in &res.variants {
                     let star = if v.variant == res.recommended_variant {
                         "*"
@@ -105,11 +107,11 @@ fn main() {
                         " "
                     };
                     println!(
-                        "{}{:<13} {:<10} {:>10.2} {:>7.1}% {:>10.6} {:>8} {:>9.4}",
+                        "{}{:<13} {:<10} {:>11} {:>7.1}% {:>10.6} {:>8} {:>9.4}",
                         star,
                         v.variant,
                         v.dtype,
-                        v.size_kb,
+                        format_bytes_kb(v.size_kb),
                         v.size_reduction_pct,
                         v.cosine_sim,
                         v.flipped_samples,
@@ -117,10 +119,10 @@ fn main() {
                     );
                 }
                 println!(
-                    "\nRecommended: {} | {:.2} KB -> {:.2} KB ({:.2}x smaller)\nArtifact: {}",
+                    "\nRecommended: {} | {} -> {} ({:.2}x smaller)\nArtifact: {}",
                     res.recommended_variant,
-                    res.baseline_size_kb,
-                    res.best_size_kb,
+                    format_bytes_kb(res.baseline_size_kb),
+                    format_bytes_kb(res.best_size_kb),
                     res.compression_ratio,
                     res.best_artifact_path
                 );

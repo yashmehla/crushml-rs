@@ -206,6 +206,30 @@ fn round6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
+/// Format a size in kilobytes human-readably as KB, MB, or GB.
+pub fn format_bytes_kb(size_kb: f64) -> String {
+    if size_kb >= 1024.0 * 1024.0 {
+        format!("{:.2} GB", size_kb / (1024.0 * 1024.0))
+    } else if size_kb >= 1024.0 {
+        format!("{:.2} MB", size_kb / 1024.0)
+    } else {
+        format!("{size_kb:.2} KB")
+    }
+}
+
+/// Format a parameter count human-readably using K, M, or B suffixes.
+pub fn format_params(params: usize) -> String {
+    if params >= 1_000_000_000 {
+        format!("{:.2}B", params as f64 / 1_000_000_000.0)
+    } else if params >= 1_000_000 {
+        format!("{:.2}M", params as f64 / 1_000_000.0)
+    } else if params >= 1_000 {
+        format!("{:.2}K", params as f64 / 1_000.0)
+    } else {
+        params.to_string()
+    }
+}
+
 fn make_run_id() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -624,25 +648,27 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             result.source_model, result.backend
         ),
         format!(
-            "- **Tensors:** {} ({} parameters)",
-            result.tensor_count, result.total_params
+            "- **Tensors:** {} ({} params)",
+            result.tensor_count,
+            format_params(result.total_params)
         ),
         format!("- **Recommended:** `{}`", result.recommended_variant),
         format!(
-            "- **Size:** `{:.2} KB` -> `{:.2} KB` (**{:.2}x smaller**)",
-            result.baseline_size_kb, result.best_size_kb, result.compression_ratio
+            "- **Size:** `{}` -> `{}` (**{:.2}x smaller**)",
+            format_bytes_kb(result.baseline_size_kb),
+            format_bytes_kb(result.best_size_kb),
+            result.compression_ratio
         ),
         String::new(),
-        "| Variant | DType | Size (KB) | Saved | Cosine Sim | Max Diff | Flips | p50 (ms) |"
-            .to_string(),
+        "| Variant | DType | Size | Saved | Cosine Sim | Max Diff | Flips | p50 (ms) |".to_string(),
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |".to_string(),
     ];
     for v in &result.variants {
         md.push(format!(
-            "| `{}` | `{}` | {:.2} | {:.1}% | {:.6} | {:.5} | {} | {:.4} |",
+            "| `{}` | `{}` | {} | {:.1}% | {:.6} | {:.5} | {} | {:.4} |",
             v.variant,
             v.dtype,
-            v.size_kb,
+            format_bytes_kb(v.size_kb),
             v.size_reduction_pct,
             v.cosine_sim,
             v.max_abs_diff,
@@ -653,4 +679,26 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     fs::write(&report_path, md.join("\n")).map_err(|e| e.to_string())?;
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_bytes_kb, format_params};
+
+    #[test]
+    fn test_format_bytes_kb() {
+        assert_eq!(format_bytes_kb(0.0), "0.00 KB");
+        assert_eq!(format_bytes_kb(512.5), "512.50 KB");
+        assert_eq!(format_bytes_kb(1024.0), "1.00 MB");
+        assert_eq!(format_bytes_kb(88_738.63), "86.66 MB");
+        assert_eq!(format_bytes_kb(1024.0 * 1024.0 * 2.5), "2.50 GB");
+    }
+
+    #[test]
+    fn test_format_params() {
+        assert_eq!(format_params(512), "512");
+        assert_eq!(format_params(1_500), "1.50K");
+        assert_eq!(format_params(22_713_728), "22.71M");
+        assert_eq!(format_params(1_250_000_000), "1.25B");
+    }
 }
