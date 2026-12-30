@@ -124,8 +124,15 @@ impl TensorData {
     }
 }
 
-/// Parse a `.safetensors` file from disk.
-pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
+/// Parsed `.safetensors` file including optional `__metadata__` header entries.
+#[derive(Debug, Clone)]
+pub struct SafetensorsFile {
+    pub tensors: Vec<TensorData>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Parse a `.safetensors` file from disk, returning tensors and any `__metadata__` entries.
+pub fn read_safetensors_with_metadata(path: &Path) -> Result<SafetensorsFile, String> {
     let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     if bytes.len() < 8 {
         return Err("Invalid safetensors file: shorter than 8-byte header length".into());
@@ -145,8 +152,11 @@ pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
 
     let payload = &bytes[header_end..];
     let mut tensors = Vec::new();
+    let mut metadata = BTreeMap::new();
     for (name, val) in raw_map {
         if name == "__metadata__" {
+            metadata = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid __metadata__ entry: {e}"))?;
             continue;
         }
         let entry: TensorHeaderEntry = serde_json::from_value(val)
@@ -178,7 +188,12 @@ pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
             raw: payload[start..end].to_vec(),
         });
     }
-    Ok(tensors)
+    Ok(SafetensorsFile { tensors, metadata })
+}
+
+/// Parse a `.safetensors` file from disk.
+pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
+    read_safetensors_with_metadata(path).map(|file| file.tensors)
 }
 
 /// Write tensors into a valid `.safetensors` file and return byte size on disk.

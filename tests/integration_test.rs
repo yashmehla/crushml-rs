@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,7 +8,9 @@ use crushml::quantize::{
     cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crushml::safetensors::{read_safetensors, write_safetensors, DType, TensorData};
+use crushml::safetensors::{
+    read_safetensors, read_safetensors_with_metadata, write_safetensors, DType, TensorData,
+};
 
 struct TempDir(PathBuf);
 
@@ -122,4 +125,47 @@ fn test_demo_sweep_generates_all_artifacts() {
     assert!(Path::new(&res.ts_snippet_path).exists());
     assert!(Path::new(&res.report_path).exists());
     assert!(Path::new(&res.results_path).exists());
+}
+
+#[test]
+fn test_preserves_safetensors_metadata_across_quantization() {
+    let dir = TempDir::new("crushml_meta");
+    let model_path = dir.path().join("meta.safetensors");
+    let weights = TensorData::from_f32("proj.weight", vec![4, 8], &[0.1; 32]);
+    let mut meta = BTreeMap::new();
+    meta.insert("format".to_string(), "pt".to_string());
+    meta.insert("source".to_string(), "unit-test".to_string());
+    write_safetensors(&model_path, &[weights], Some(meta)).unwrap();
+
+    let parsed = read_safetensors_with_metadata(&model_path).unwrap();
+    assert_eq!(
+        parsed.metadata.get("format").map(String::as_str),
+        Some("pt")
+    );
+    assert_eq!(
+        parsed.metadata.get("source").map(String::as_str),
+        Some("unit-test")
+    );
+
+    let out_dir = dir.path().join("out");
+    let res = run_crush(&CrushConfig {
+        model_path: Some(model_path),
+        output_dir: out_dir,
+        ..Default::default()
+    })
+    .unwrap();
+    let best = read_safetensors_with_metadata(Path::new(&res.best_artifact_path)).unwrap();
+    assert_eq!(best.metadata.get("format").map(String::as_str), Some("pt"));
+    assert_eq!(
+        best.metadata.get("source").map(String::as_str),
+        Some("unit-test")
+    );
+    assert_eq!(
+        best.metadata.get("crushml_variant").map(String::as_str),
+        Some(res.recommended_variant.as_str())
+    );
+    assert_eq!(
+        best.metadata.get("crushml_version").map(String::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
 }

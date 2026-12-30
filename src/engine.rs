@@ -13,7 +13,7 @@ use crate::quantize::{
     cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     max_abs_diff, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crate::safetensors::{read_safetensors, write_safetensors, DType, TensorData};
+use crate::safetensors::{read_safetensors_with_metadata, write_safetensors, DType, TensorData};
 
 /// Configuration for a `crushml` quantization sweep.
 #[derive(Debug, Clone)]
@@ -214,23 +214,35 @@ fn make_run_id() -> String {
     format!("run-{secs}")
 }
 
+fn variant_metadata(base: &BTreeMap<String, String>, variant: &str) -> BTreeMap<String, String> {
+    let mut meta = base.clone();
+    meta.insert("crushml_variant".to_string(), variant.to_string());
+    meta.insert(
+        "crushml_version".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    meta
+}
+
 /// Execute the Rust quantization & benchmarking sweep.
 pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     let run_id = make_run_id();
     let run_dir = config.output_dir.join(&run_id);
     fs::create_dir_all(&run_dir).map_err(|e| format!("Cannot create output dir: {e}"))?;
 
-    let (source_label, raw_tensors) = if config.demo {
+    let (source_label, raw_tensors, source_metadata) = if config.demo {
         (
             "demo_mlp_safetensors (64-256-128-8)".to_string(),
             generate_demo_tensors(config.seed),
+            BTreeMap::new(),
         )
     } else {
         let p = config
             .model_path
             .as_ref()
             .ok_or_else(|| "Provide a .safetensors path or pass --demo".to_string())?;
-        (p.display().to_string(), read_safetensors(p)?)
+        let file = read_safetensors_with_metadata(p)?;
+        (p.display().to_string(), file.tensors, file.metadata)
     };
 
     if raw_tensors.is_empty() {
@@ -275,7 +287,11 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         .collect();
     fp32_tensors.extend(passthrough.iter().cloned());
     let fp32_path = run_dir.join("model_fp32.safetensors");
-    let fp32_bytes = write_safetensors(&fp32_path, &fp32_tensors, None)?;
+    let fp32_bytes = write_safetensors(
+        &fp32_path,
+        &fp32_tensors,
+        Some(variant_metadata(&source_metadata, "fp32_baseline")),
+    )?;
     let baseline_kb = if let Some(p) = &config.model_path {
         round2(fs::metadata(p).map(|m| m.len()).unwrap_or(fp32_bytes) as f64 / 1024.0)
     } else {
@@ -430,7 +446,11 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         .collect();
     fp16_tensors.extend(passthrough.iter().cloned());
     let fp16_path = run_dir.join("model_fp16.safetensors");
-    let fp16_bytes = write_safetensors(&fp16_path, &fp16_tensors, None)?;
+    let fp16_bytes = write_safetensors(
+        &fp16_path,
+        &fp16_tensors,
+        Some(variant_metadata(&source_metadata, "fp16")),
+    )?;
     record_variant("fp16", "F16", fp16_path, fp16_bytes, fp16_recon, &|| {
         let s: f32 = fp16_tensors
             .par_iter()
@@ -476,7 +496,11 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         }
         st_tensors.extend(passthrough.iter().cloned());
         let path = run_dir.join(format!("model_{vname}.safetensors"));
-        let bytes = write_safetensors(&path, &st_tensors, None)?;
+        let bytes = write_safetensors(
+            &path,
+            &st_tensors,
+            Some(variant_metadata(&source_metadata, vname)),
+        )?;
         let st_ref = &st_tensors;
         let recon_ref = &recon;
         record_variant(vname, "I8", path, bytes, recon.clone(), &|| {
@@ -528,7 +552,11 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     }
     int4_tensors.extend(passthrough.iter().cloned());
     let int4_path = run_dir.join("model_int4_packed.safetensors");
-    let int4_bytes = write_safetensors(&int4_path, &int4_tensors, None)?;
+    let int4_bytes = write_safetensors(
+        &int4_path,
+        &int4_tensors,
+        Some(variant_metadata(&source_metadata, "int4_packed")),
+    )?;
     let int4_st_ref = &int4_tensors;
     let int4_ref = &int4_recon;
     record_variant(
