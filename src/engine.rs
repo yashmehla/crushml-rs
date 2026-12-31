@@ -803,6 +803,91 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     Ok(result)
 }
 
+/// Exported GGUF artifact information.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GgufArtifact {
+    pub quantization: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+/// Summary of a GGUF export operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GgufExportResult {
+    pub source_model: String,
+    pub tensor_count: usize,
+    pub output_dir: String,
+    pub artifacts: Vec<GgufArtifact>,
+}
+
+/// Export Q4_0 and Q8_0 GGUF tensor containers.
+pub fn run_gguf_export(config: &CrushConfig) -> Result<GgufExportResult, String> {
+    use crate::gguf::{write_gguf, GgufQuantization};
+
+    let (source_model, tensors) = if config.demo {
+        (
+            "demo_mlp_safetensors (64-256-128-8)".to_string(),
+            generate_demo_tensors(config.seed),
+        )
+    } else {
+        let path = config
+            .model_path
+            .as_ref()
+            .ok_or_else(|| "Provide a .safetensors path or pass --demo".to_string())?;
+
+        (
+            path.display().to_string(),
+            crate::safetensors::read_safetensors(path)?,
+        )
+    };
+
+    if tensors.is_empty() {
+        return Err("Input file contains 0 tensors".into());
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+
+    let run_dir = config.output_dir.join(format!("run-{timestamp}-gguf"));
+
+    fs::create_dir_all(&config.output_dir).map_err(|error| error.to_string())?;
+
+    fs::create_dir(&run_dir).map_err(|error| error.to_string())?;
+
+    let export = (|| {
+        let mut artifacts = Vec::new();
+
+        for (filename, name, quantization) in [
+            ("model_q4_0.gguf", "Q4_0", GgufQuantization::Q4_0),
+            ("model_q8_0.gguf", "Q8_0", GgufQuantization::Q8_0),
+        ] {
+            let path = run_dir.join(filename);
+            let size_bytes = write_gguf(&path, &tensors, quantization)?;
+
+            artifacts.push(GgufArtifact {
+                quantization: name.to_string(),
+                path: path.display().to_string(),
+                size_bytes,
+            });
+        }
+
+        Ok(GgufExportResult {
+            source_model,
+            tensor_count: tensors.len(),
+            output_dir: run_dir.display().to_string(),
+            artifacts,
+        })
+    })();
+
+    if export.is_err() {
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    export
+}
+
 #[cfg(test)]
 mod tests {
     use super::{format_bytes_kb, format_params, lexical_normalize, normalize_path};

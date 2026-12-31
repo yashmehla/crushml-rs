@@ -770,3 +770,103 @@ fn test_non_demo_references_original_model_without_rewriting_fp32() {
         );
     }
 }
+
+#[test]
+fn test_gguf_cli_demo_exports_both_formats() {
+    let directory = TempDir::new("gguf_cli");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--format", "gguf", "--json", "--output"])
+        .arg(directory.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    assert_eq!(result["tensor_count"].as_u64(), Some(6));
+
+    let artifacts = result["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 2);
+
+    for (artifact, expected) in artifacts.iter().zip(["Q4_0", "Q8_0"]) {
+        assert_eq!(artifact["quantization"].as_str(), Some(expected));
+
+        let path = Path::new(artifact["path"].as_str().unwrap());
+        let bytes = fs::read(path).unwrap();
+
+        assert_eq!(&bytes[..4], b"GGUF");
+        assert_eq!(artifact["size_bytes"].as_u64(), Some(bytes.len() as u64));
+    }
+}
+
+#[test]
+fn test_cli_defaults_to_safetensors() {
+    let directory = TempDir::new("default_cli");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--json", "--output"])
+        .arg(directory.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    assert_eq!(result["backend"].as_str(), Some("rust-safetensors"));
+    assert_eq!(result["variants"].as_array().unwrap().len(), 5);
+
+    for variant in result["variants"].as_array().unwrap() {
+        let path = variant["artifact"].as_str().unwrap();
+        assert!(path.ends_with(".safetensors"));
+        assert!(Path::new(path).exists());
+    }
+}
+
+#[test]
+fn test_gguf_cli_rejects_unsupported_options() {
+    let directory = TempDir::new("gguf_invalid");
+
+    for extra in [
+        vec!["--ui"],
+        vec!["--max-drop", "0.1"],
+        vec!["--format", "invalid"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .args(["run", "--demo", "--format", "gguf", "--output"])
+            .arg(directory.path())
+            .args(extra)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+    }
+}
+
+#[test]
+fn test_gguf_export_from_safetensors_file() {
+    let directory = TempDir::new("gguf_input");
+    let input = directory.path().join("input.safetensors");
+
+    let tensor = TensorData::from_f32("weight", vec![2, 32], &[0.5; 64]);
+
+    write_safetensors(&input, &[tensor], None).unwrap();
+
+    let result = crushml::engine::run_gguf_export(&CrushConfig {
+        model_path: Some(input),
+        output_dir: directory.path().join("output"),
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(result.tensor_count, 1);
+    assert_eq!(result.artifacts.len(), 2);
+
+    for artifact in result.artifacts {
+        let bytes = fs::read(artifact.path).unwrap();
+        assert_eq!(&bytes[..4], b"GGUF");
+        assert_eq!(bytes.len() as u64, artifact.size_bytes);
+    }
+}

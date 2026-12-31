@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::process;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use crushml::diff::diff_checkpoints;
-use crushml::engine::{format_bytes_kb, format_params, run_crush, CrushConfig};
+use crushml::engine::{format_bytes_kb, format_params, run_crush, run_gguf_export, CrushConfig};
 use crushml::server::serve_dashboard;
 
 #[derive(Parser)]
@@ -17,6 +17,12 @@ use crushml::server::serve_dashboard;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ExportFormat {
+    Safetensors,
+    Gguf,
 }
 
 #[derive(Subcommand)]
@@ -34,6 +40,9 @@ enum Commands {
         /// Output directory for compressed artifacts and reports.
         #[arg(short, long, default_value = ".crushml")]
         output: PathBuf,
+        /// Output artifact format.
+        #[arg(long, value_enum, default_value = "safetensors")]
+        format: ExportFormat,
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
         #[arg(long, default_value_t = 0.015)]
         max_drop: f64,
@@ -108,6 +117,7 @@ fn main() {
         Commands::Run {
             model_path,
             output,
+            format,
             max_drop,
             demo,
             json,
@@ -129,6 +139,40 @@ fn main() {
                 demo,
                 seed: 42,
             };
+            if format == ExportFormat::Gguf {
+                if ui {
+                    eprintln!("Error: --ui is currently supported only for safetensors");
+                    process::exit(2);
+                }
+
+                if max_drop != 0.015 {
+                    eprintln!("Error: --max-drop is only supported for the safetensors sweep");
+                    process::exit(2);
+                }
+
+                let result = match run_gguf_export(&cfg) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!("Error: {error}");
+                        process::exit(1);
+                    }
+                };
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                } else {
+                    println!("GGUF export: {} tensors", result.tensor_count);
+                    for artifact in result.artifacts {
+                        println!(
+                            "{}: {} bytes ({})",
+                            artifact.quantization, artifact.size_bytes, artifact.path
+                        );
+                    }
+                }
+
+                return;
+            }
+
             let res = match run_crush(&cfg) {
                 Ok(r) => r,
                 Err(e) => {

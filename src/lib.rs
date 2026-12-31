@@ -19,3 +19,7 @@ pub mod safetensors;
 pub mod server;
 
 pub use engine::{run_crush, CrushConfig, CrushResult, VariantReport};
+
+pub mod gguf_quant;
+
+pub mod gguf;

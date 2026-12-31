@@ -132,6 +132,15 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 crushml, including a configured `RAYON_NUM_THREADS` value. The existing
 `crushml --version` flag still prints only the crate version.
 
+## GGUF Export
+
+Export SafeTensors weights using Q4_0 and Q8_0 quantization.
+
+    crushml run model.safetensors --format gguf
+    crushml run --demo --format gguf --json
+
+SafeTensors remains the default format. GGUF export produces tensor containers, not inference-ready models.
+
 ## Library Usage
 
 Two runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
