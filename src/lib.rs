@@ -9,6 +9,7 @@
 
 pub mod codegen;
 pub mod engine;
+pub mod gguf_reader;
 pub mod quantize;
 pub mod safetensors;
 pub mod server;
