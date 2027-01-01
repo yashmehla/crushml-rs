@@ -56,6 +56,14 @@ enum Commands {
     },
 }
 
+fn validate_max_drop(max_drop: f64) -> Result<(), String> {
+    if (0.0..=1.0).contains(&max_drop) {
+        Ok(())
+    } else {
+        Err("--max-drop must be between 0.0 and 1.0".to_string())
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
@@ -70,6 +78,10 @@ fn main() {
         } => {
             if !demo && model_path.is_none() {
                 eprintln!("Error: provide a .safetensors path or pass --demo");
+                process::exit(2);
+            }
+            if let Err(e) = validate_max_drop(max_drop) {
+                eprintln!("Error: {e}");
                 process::exit(2);
             }
             let cfg = CrushConfig {
@@ -144,5 +156,24 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_max_drop;
+
+    #[test]
+    fn max_drop_accepts_values_in_range() {
+        assert!(validate_max_drop(0.0).is_ok());
+        assert!(validate_max_drop(0.015).is_ok());
+        assert!(validate_max_drop(1.0).is_ok());
+    }
+
+    #[test]
+    fn max_drop_rejects_values_outside_range_and_nan() {
+        assert!(validate_max_drop(-0.1).is_err());
+        assert!(validate_max_drop(1.1).is_err());
+        assert!(validate_max_drop(f64::NAN).is_err());
     }
 }
