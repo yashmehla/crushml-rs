@@ -870,3 +870,66 @@ fn test_gguf_export_from_safetensors_file() {
         assert_eq!(bytes.len() as u64, artifact.size_bytes);
     }
 }
+
+#[test]
+fn test_gguf_export_reader_roundtrip() {
+    use crushml::gguf::{write_gguf, GgufQuantization};
+    use crushml::gguf_reader::{read_gguf, GgufType};
+
+    let dir = TempDir::new("gguf_readback");
+
+    let weights: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) / 8.0).collect();
+
+    let ids: [i64; 3] = [0, -1, 9007199254740993];
+    let raw_ids: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let tensors = vec![
+        TensorData::from_f32("weight", vec![2, 32], &weights),
+        TensorData::from_f32("bias", vec![3], &[1.0, -2.0, 3.0]),
+        TensorData {
+            name: "position_ids".into(),
+            dtype: DType::I64,
+            shape: vec![3],
+            raw: raw_ids.clone(),
+        },
+    ];
+
+    for (name, quantization, tolerance) in [
+        ("q4", GgufQuantization::Q4_0, 0.5_f32),
+        ("q8", GgufQuantization::Q8_0, 0.04_f32),
+    ] {
+        let path = dir.path().join(format!("{name}.gguf"));
+        write_gguf(&path, &tensors, quantization).unwrap();
+
+        let file = read_gguf(&path).unwrap();
+
+        assert_eq!(file.tensors.len(), 3);
+
+        let weight = file.tensor("weight").unwrap();
+        assert_eq!(weight.shape, vec![2, 32]);
+
+        match name {
+            "q4" => assert!(matches!(&weight.dtype, GgufType::Q4_0)),
+            _ => assert!(matches!(&weight.dtype, GgufType::Q8_0)),
+        }
+
+        let decoded = weight.to_f32().unwrap();
+        assert_eq!(decoded.len(), weights.len());
+
+        let error = decoded
+            .iter()
+            .zip(&weights)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+
+        println!("{name}: maximum absolute error = {error}");
+        assert!(error <= tolerance);
+
+        let bias = file.tensor("bias").unwrap();
+        assert_eq!(bias.to_f32().unwrap(), vec![1.0, -2.0, 3.0]);
+
+        let position_ids = file.tensor("position_ids").unwrap();
+        assert!(matches!(&position_ids.dtype, GgufType::Plain(DType::I64)));
+        assert_eq!(position_ids.raw, raw_ids);
+    }
+}
