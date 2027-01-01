@@ -165,12 +165,21 @@ impl TensorInfo {
     }
 }
 
+/// Parsed contents of a `.safetensors` file or sharded checkpoint, including `__metadata__`.
+#[derive(Debug, Clone)]
+pub struct SafetensorsFile {
+    pub tensors: Vec<TensorData>,
+    pub metadata: BTreeMap<String, String>,
+}
+
 /// A `.safetensors` file whose header is parsed and whose tensors are read one at a time.
 pub struct SafetensorsReader {
     file: File,
     path: PathBuf,
     /// Tensors in name order.
     pub tensors: Vec<TensorInfo>,
+    /// File-level `__metadata__` header entries, if any.
+    pub metadata: BTreeMap<String, String>,
     /// File position of each tensor's data, parallel to `tensors`.
     offsets: Vec<u64>,
 }
@@ -202,9 +211,12 @@ impl SafetensorsReader {
 
         let payload_len = file_len - header_end;
         let mut tensors = Vec::new();
+        let mut metadata = BTreeMap::new();
         let mut offsets = Vec::new();
         for (name, val) in raw_map {
             if name == "__metadata__" {
+                metadata = serde_json::from_value(val)
+                    .map_err(|e| format!("Invalid '__metadata__' header entry: {e}"))?;
                 continue;
             }
             let entry: TensorHeaderEntry = serde_json::from_value(val)
@@ -236,6 +248,7 @@ impl SafetensorsReader {
             file,
             path: path.to_path_buf(),
             tensors,
+            metadata,
             offsets,
         })
     }
@@ -276,6 +289,8 @@ pub struct CheckpointReader {
     shards: Vec<SafetensorsReader>,
     /// Tensors of all shards in name order.
     pub tensors: Vec<TensorInfo>,
+    /// Merged `__metadata__` header entries across shards (first shard wins on key conflict).
+    pub metadata: BTreeMap<String, String>,
     /// (shard, position in that shard) of each tensor, parallel to `tensors`.
     locations: Vec<(usize, usize)>,
 }
@@ -303,6 +318,7 @@ impl CheckpointReader {
         Ok(Self {
             path,
             tensors: reader.tensors.clone(),
+            metadata: reader.metadata.clone(),
             locations: (0..reader.tensors.len()).map(|i| (0, i)).collect(),
             shards: vec![reader],
         })
@@ -321,6 +337,7 @@ impl CheckpointReader {
 
         let mut shards = Vec::with_capacity(names_by_file.len());
         let mut entries = Vec::with_capacity(index.weight_map.len());
+        let mut metadata = BTreeMap::new();
         for (file, names) in names_by_file {
             // An index comes with a downloaded model, so it must not reach outside its own folder.
             let inside = Path::new(file)
@@ -352,6 +369,9 @@ impl CheckpointReader {
             if let Some(missing) = listed.next() {
                 return Err(missing_tensor(file, missing));
             }
+            for (key, value) in &shard.metadata {
+                metadata.entry(key.clone()).or_insert_with(|| value.clone());
+            }
             shards.push(shard);
         }
         entries.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
@@ -360,6 +380,7 @@ impl CheckpointReader {
             path,
             shards,
             tensors,
+            metadata,
             locations,
         })
     }
@@ -396,8 +417,19 @@ fn missing_tensor(file: &str, name: &str) -> String {
 /// Read a whole checkpoint from disk: a `.safetensors` file, or a sharded one
 /// given as its index or directory (see [`CheckpointReader::open`]).
 pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
+    Ok(read_safetensors_with_metadata(path)?.tensors)
+}
+
+/// Read a whole checkpoint along with its `__metadata__` header entries.
+pub fn read_safetensors_with_metadata(path: &Path) -> Result<SafetensorsFile, String> {
     let mut reader = CheckpointReader::open(path)?;
-    (0..reader.tensors.len()).map(|i| reader.read(i)).collect()
+    let tensors = (0..reader.tensors.len())
+        .map(|i| reader.read(i))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(SafetensorsFile {
+        tensors,
+        metadata: reader.metadata,
+    })
 }
 
 /// Writes a `.safetensors` file one tensor at a time.

@@ -102,6 +102,13 @@ impl TensorSource {
         }
     }
 
+    fn metadata(&self) -> BTreeMap<String, String> {
+        match self {
+            TensorSource::File(reader) => reader.metadata.clone(),
+            TensorSource::Memory(_) => BTreeMap::new(),
+        }
+    }
+
     /// Size of the original weight files; the demo model has none.
     fn size_bytes(&self) -> Result<u64, String> {
         match self {
@@ -504,6 +511,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             }
         })
         .collect();
+    let base_metadata = source.metadata();
     let mut writers: Vec<Option<SafetensorsWriter>> = Vec::with_capacity(VARIANTS.len());
     for (variant, path) in paths.iter().enumerate() {
         if variant == FP32 && baseline_model_path.is_some() {
@@ -515,7 +523,20 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             .flat_map(|&i| declare_outputs(variant, &infos[i]))
             .collect();
         declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
-        writers.push(Some(SafetensorsWriter::create(path, &declared, None)?));
+        let mut metadata = base_metadata.clone();
+        metadata.insert(
+            "crushml_variant".to_string(),
+            VARIANTS[variant].0.to_string(),
+        );
+        metadata.insert(
+            "crushml_version".to_string(),
+            env!("CARGO_PKG_VERSION").to_string(),
+        );
+        writers.push(Some(SafetensorsWriter::create(
+            path,
+            &declared,
+            Some(metadata),
+        )?));
     }
 
     // Optional demo forward-pass probe if tensors form an MLP

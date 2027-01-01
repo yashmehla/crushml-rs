@@ -8,7 +8,9 @@ use crushml::quantize::{
     cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crushml::safetensors::{read_safetensors, write_safetensors, DType, TensorData};
+use crushml::safetensors::{
+    read_safetensors, read_safetensors_with_metadata, write_safetensors, DType, TensorData,
+};
 
 struct TempDir(PathBuf);
 
@@ -645,13 +647,20 @@ fn test_streamed_outputs_match_in_memory_quantization() {
         ));
     }
 
-    for (file, mut expected) in [
-        ("model_int8_channel.safetensors", int8),
-        ("model_int4_packed.safetensors", int4),
+    for (variant, file, mut expected) in [
+        ("int8_channel", "model_int8_channel.safetensors", int8),
+        ("int4_packed", "model_int4_packed.safetensors", int4),
     ] {
         expected.push(ids.clone());
         let reference = dir.join(file);
-        write_safetensors(&reference, &expected, None).unwrap();
+        let metadata = std::collections::BTreeMap::from([
+            ("crushml_variant".to_string(), variant.to_string()),
+            (
+                "crushml_version".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+        ]);
+        write_safetensors(&reference, &expected, Some(metadata)).unwrap();
         let streamed = std::path::Path::new(&result.output_dir).join(file);
         assert!(
             std::fs::read(streamed).unwrap() == std::fs::read(reference).unwrap(),
@@ -1171,4 +1180,106 @@ fn test_sharded_checkpoint_in_hugging_face_cache_layout() {
     assert_eq!(res.tensor_count, 5);
     let baseline = Path::new(&res.variants[0].artifact);
     assert_eq!(read_safetensors(baseline).unwrap().len(), 5);
+}
+
+#[test]
+fn test_safetensors_preserves_metadata_roundtrip() {
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("crushml_metadata_roundtrip");
+    let model_path = dir.path().join("hf.safetensors");
+    let weights = TensorData::from_f32("proj.weight", vec![4, 8], &[0.1; 32]);
+    let input_meta = BTreeMap::from([
+        ("format".to_string(), "pt".to_string()),
+        ("source".to_string(), "hf-unit-test".to_string()),
+    ]);
+    write_safetensors(&model_path, &[weights], Some(input_meta)).unwrap();
+
+    let loaded = read_safetensors_with_metadata(&model_path).unwrap();
+    assert_eq!(loaded.tensors.len(), 1);
+    assert_eq!(
+        loaded.metadata.get("format").map(String::as_str),
+        Some("pt")
+    );
+    assert_eq!(
+        loaded.metadata.get("source").map(String::as_str),
+        Some("hf-unit-test")
+    );
+
+    let res = run_crush(&CrushConfig {
+        model_path: Some(model_path),
+        output_dir: dir.path().join("out"),
+        ..Default::default()
+    })
+    .unwrap();
+
+    for v in res.variants.iter().filter(|v| v.variant != "fp32_baseline") {
+        let out_file = read_safetensors_with_metadata(Path::new(&v.artifact)).unwrap();
+        assert_eq!(
+            out_file.metadata.get("format").map(String::as_str),
+            Some("pt"),
+            "variant {} dropped 'format'",
+            v.variant
+        );
+        assert_eq!(
+            out_file.metadata.get("source").map(String::as_str),
+            Some("hf-unit-test"),
+            "variant {} dropped 'source'",
+            v.variant
+        );
+        assert_eq!(
+            out_file.metadata.get("crushml_variant").map(String::as_str),
+            Some(v.variant.as_str())
+        );
+        assert_eq!(
+            out_file.metadata.get("crushml_version").map(String::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    // Verify sharded checkpoints also merge __metadata__ cleanly across shards.
+    let shard_dir = dir.path().join("sharded");
+    fs::create_dir_all(&shard_dir).unwrap();
+    let s1 = TensorData::from_f32("a.weight", vec![2, 4], &[0.2; 8]);
+    let s2 = TensorData::from_f32("b.weight", vec![2, 4], &[0.3; 8]);
+    write_safetensors(
+        &shard_dir.join(SHARD_1),
+        &[s1],
+        Some(BTreeMap::from([
+            ("format".to_string(), "pt".to_string()),
+            ("origin".to_string(), "shard-1".to_string()),
+        ])),
+    )
+    .unwrap();
+    write_safetensors(
+        &shard_dir.join(SHARD_2),
+        &[s2],
+        Some(BTreeMap::from([
+            ("origin".to_string(), "shard-2".to_string()),
+            ("extra".to_string(), "kept".to_string()),
+        ])),
+    )
+    .unwrap();
+    write_index(
+        &shard_dir,
+        serde_json::json!({
+            "a.weight": SHARD_1,
+            "b.weight": SHARD_2,
+        }),
+    );
+
+    let sharded = read_safetensors_with_metadata(&shard_dir).unwrap();
+    assert_eq!(sharded.tensors.len(), 2);
+    assert_eq!(
+        sharded.metadata.get("format").map(String::as_str),
+        Some("pt")
+    );
+    assert_eq!(
+        sharded.metadata.get("origin").map(String::as_str),
+        Some("shard-1")
+    );
+    assert_eq!(
+        sharded.metadata.get("extra").map(String::as_str),
+        Some("kept")
+    );
 }
