@@ -1,10 +1,13 @@
 //! CLI entrypoint for `crushml`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
+use crushml::codegen::{
+    generate_python_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
+};
 use crushml::diff::diff_checkpoints;
 use crushml::engine::{
     format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export, CrushConfig,
@@ -40,8 +43,28 @@ enum CompletionShell {
     Powershell,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Language {
+    Rs,
+    Ts,
+    Py,
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Regenerate loaders from a saved results.json without quantizing again.
+    Bundle {
+        results_file: PathBuf,
+        /// Variant to use (defaults to the report recommendation).
+        #[arg(long)]
+        variant: Option<String>,
+        /// Generate only one language (defaults to all three).
+        #[arg(long, value_enum)]
+        lang: Option<Language>,
+        /// Destination for new files. Existing files are never overwritten.
+        #[arg(short, long, default_value = ".", value_name = "DIR")]
+        output: PathBuf,
+    },
     /// Generate shell completion scripts.
     Completions {
         /// Shell to generate completions for.
@@ -201,9 +224,90 @@ where
     })
 }
 
+fn bundle(
+    results_file: &Path,
+    variant: Option<&str>,
+    lang: Option<Language>,
+    output: &Path,
+) -> Result<(), String> {
+    let file = std::fs::File::open(results_file)
+        .map_err(|e| format!("{}: {e}", results_file.display()))?;
+    let report: crushml::CrushResult = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| format!("Invalid results file {}: {e}", results_file.display()))?;
+    let name = variant.unwrap_or(&report.recommended_variant);
+    let selected = report
+        .variants
+        .iter()
+        .find(|v| v.variant == name)
+        .ok_or_else(|| format!("Unknown variant '{name}'"))?;
+
+    // Reports can move across platforms. Never embed a local path or arbitrary
+    // report text in generated source.
+    let artifact = selected
+        .artifact
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let safe = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if !safe(name) || !safe(artifact) || matches!(artifact, "." | "..") {
+        return Err("Invalid variant or artifact filename".into());
+    }
+
+    let languages = [Language::Rs, Language::Ts, Language::Py];
+    let targets = lang
+        .as_ref()
+        .map(std::slice::from_ref)
+        .unwrap_or(&languages);
+    let mut files = Vec::new();
+    for target in targets {
+        let (filename, source) = match target {
+            Language::Rs => ("infer.rs", generate_rust_snippet(artifact, name)),
+            Language::Py => ("infer.py", generate_python_snippet(artifact)),
+            Language::Ts => {
+                // ONNX Runtime Web requires a separately exported ONNX graph.
+                let stem = artifact.strip_suffix(".safetensors").unwrap_or(artifact);
+                (
+                    "infer.ts",
+                    generate_ts_bundle_snippet(&format!("{stem}.onnx")),
+                )
+            }
+        };
+        let path = output.join(filename);
+        if path.exists() {
+            return Err(format!(
+                "{} already exists, choose another output directory",
+                path.display()
+            ));
+        }
+        files.push((path, source));
+    }
+
+    std::fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    for (path, source) in files {
+        crushml::engine::write_new_file(&path, source)?;
+        println!("Wrote {}", path.display());
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Bundle {
+            results_file,
+            variant,
+            lang,
+            output,
+        } => {
+            if let Err(e) = bundle(&results_file, variant.as_deref(), lang, &output) {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        }
         Commands::Completions { shell } => {
             let shell = match shell {
                 CompletionShell::Bash => Shell::Bash,

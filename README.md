@@ -139,6 +139,7 @@ The recommended variant still uses the existing cosine-drop budget.
 | `crushml info [--json]` | Print the crate version, build target OS and architecture, and Rayon thread count. |
 | `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
+| `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR]` | Regenerate loaders for a saved run. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |
 
@@ -193,6 +194,24 @@ an active mapping prevents deleting or renaming the file until the command exits
 Library callers opting into memory mapping must use the explicitly `unsafe`
 `SafetensorsReader::open_mmap`, `CheckpointReader::open_mmap`, or
 `crushml::run_crush_mmap` entry points.
+
+## Regenerate loaders from a saved run
+
+```bash
+crushml bundle path/to/results.json -o loaders
+crushml bundle path/to/results.json --variant fp16 --lang py -o fp16-loader
+```
+
+The first command uses the recommended variant and writes `infer.rs`, `infer.ts`
+and `infer.py`. Use `--lang rs`, `--lang ts` or `--lang py` for one language.
+The output defaults to the current directory. Existing files are never replaced.
+
+Only the report is needed to generate the snippets. The command does not retrain,
+quantize or copy weights. Run the Rust or Python loader from the directory
+containing the selected safetensors file. Python requires `safetensors` and
+`numpy`. The TypeScript example uses `onnxruntime-web` with a single flat input
+and needs a separately exported ONNX model served at the corresponding URL
+(e.g. `/model_fp16.onnx`). The report does not store input dimensions.
 
 ## Sharded checkpoints
 

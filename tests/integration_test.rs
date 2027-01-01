@@ -2443,3 +2443,80 @@ fn test_fp8_tensors_survive_a_file_roundtrip() {
         assert!(!got.dtype.is_float());
     }
 }
+
+#[test]
+fn bundle_regenerates_snippets_from_a_saved_report() {
+    let dir = TempDir::new("crushml_bundle");
+    let result = run_crush(&CrushConfig {
+        demo: true,
+        output_dir: dir.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = dir.path().join("snippets");
+    let bundle = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .arg("bundle")
+            .arg(&result.results_path)
+            .arg("-o")
+            .arg(&out)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let original = fs::read_to_string(&result.results_path).unwrap();
+    let mut moved = result.clone();
+    moved.variants[0].artifact = "bad\"name.safetensors".into();
+    fs::write(&result.results_path, serde_json::to_vec(&moved).unwrap()).unwrap();
+    assert!(!bundle(&["--variant", &moved.variants[0].variant])
+        .status
+        .success());
+    assert!(!out.exists());
+    fs::write(&result.results_path, original).unwrap();
+
+    let invalid = bundle(&["--variant", "absent"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("absent"));
+    assert!(!out.exists());
+
+    for (lang, filename) in [
+        ("rs", "model_fp16.safetensors"),
+        ("py", "model_fp16.safetensors"),
+        ("ts", "model_fp16.onnx"),
+    ] {
+        let output = bundle(&["--variant", "fp16", "--lang", lang]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let snippet = fs::read_to_string(out.join(format!("infer.{lang}"))).unwrap();
+        assert!(snippet.contains(filename));
+        assert!(!snippet.contains(dir.path().to_str().unwrap()));
+    }
+    fs::write(out.join("infer.py"), "keep me").unwrap();
+    assert!(!bundle(&[]).status.success());
+    assert_eq!(fs::read_to_string(out.join("infer.py")).unwrap(), "keep me");
+
+    let defaults = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .current_dir(dir.path())
+        .arg("bundle")
+        .arg(&result.results_path)
+        .output()
+        .unwrap();
+    assert!(
+        defaults.status.success(),
+        "{}",
+        String::from_utf8_lossy(&defaults.stderr)
+    );
+    for name in ["infer.rs", "infer.py", "infer.ts"] {
+        let snippet = fs::read_to_string(dir.path().join(name)).unwrap();
+        let stem = Path::new(&result.best_artifact_path)
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(snippet.contains(stem));
+    }
+}

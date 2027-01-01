@@ -505,7 +505,8 @@ fn create_run_dir(output_dir: &Path) -> Result<(String, PathBuf), String> {
     ))
 }
 
-fn write_new_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
+/// Write a new output without overwriting an existing file.
+pub fn write_new_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
