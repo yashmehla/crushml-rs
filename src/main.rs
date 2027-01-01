@@ -9,6 +9,7 @@ use crushml::diff::diff_checkpoints;
 use crushml::engine::{
     format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export, CrushConfig,
 };
+use crushml::quantize::active_simd_backend;
 use crushml::server::serve_dashboard;
 
 #[derive(Parser)]
@@ -46,6 +47,12 @@ enum Commands {
     },
     /// Print version, build platform, and Rayon thread count.
     Info {
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diagnose the runtime platform, SIMD backend, threads, and loopback HTTP binding.
+    Doctor {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -149,6 +156,41 @@ fn main() {
                 println!("OS: {os}");
                 println!("Architecture: {arch}");
                 println!("Rayon threads: {rayon_threads}");
+            }
+        }
+        Commands::Doctor { json } => {
+            let os = std::env::consts::OS;
+            let arch = std::env::consts::ARCH;
+            let simd_backend = active_simd_backend();
+            let rayon_threads = rayon::current_num_threads();
+            let (loopback_bind, loopback_bind_error) =
+                match std::net::TcpListener::bind("127.0.0.1:0") {
+                    Ok(listener) => {
+                        drop(listener);
+                        (true, None)
+                    }
+                    Err(error) => (false, Some(error.to_string())),
+                };
+
+            if json {
+                let info = serde_json::json!({
+                    "os": os,
+                    "arch": arch,
+                    "simd_backend": simd_backend,
+                    "rayon_threads": rayon_threads,
+                    "loopback_bind": loopback_bind,
+                    "loopback_bind_error": loopback_bind_error,
+                });
+                println!("{}", serde_json::to_string_pretty(&info).unwrap());
+            } else {
+                println!("OS: {os}");
+                println!("Architecture: {arch}");
+                println!("SIMD backend: {simd_backend}");
+                println!("Rayon threads: {rayon_threads}");
+                match loopback_bind_error {
+                    Some(error) => println!("Loopback HTTP bind: FAILED ({error})"),
+                    None => println!("Loopback HTTP bind: OK"),
+                }
             }
         }
         Commands::Run {

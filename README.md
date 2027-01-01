@@ -114,6 +114,7 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 | Command | Purpose |
 | --- | --- |
 | `crushml info [--json]` | Print the crate version, build target OS and architecture, and Rayon thread count. |
+| `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |

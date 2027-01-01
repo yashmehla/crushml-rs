@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::engine::{run_crush, run_crush_mmap, CrushConfig, CrushResult};
 use crushml::quantize::{
-    cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
-    quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
+    active_simd_backend, cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed,
+    dequantize_int8, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
 use crushml::safetensors::{
     read_safetensors, read_safetensors_with_metadata, write_safetensors, CheckpointReader, DType,
@@ -347,6 +347,60 @@ fn test_cli_info_json() {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "rayon_threads": 3,
+        })
+    );
+}
+
+#[test]
+fn test_cli_doctor_text_is_read_only() {
+    let dir = TempDir::new("crushml_cli_doctor");
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("doctor")
+        .env("RAYON_NUM_THREADS", "2")
+        .current_dir(dir.path())
+        .output()
+        .expect("run crushml doctor");
+
+    assert!(
+        output.status.success(),
+        "CLI stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(&format!("OS: {}", std::env::consts::OS)));
+    assert!(stdout.contains(&format!("Architecture: {}", std::env::consts::ARCH)));
+    assert!(stdout.contains(&format!("SIMD backend: {}", active_simd_backend())));
+    assert!(stdout.contains("Rayon threads: 2"));
+    assert!(stdout.contains("Loopback HTTP bind: OK"));
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn test_cli_doctor_json() {
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["doctor", "--json"])
+        .env("RAYON_NUM_THREADS", "3")
+        .output()
+        .expect("run crushml doctor as JSON");
+
+    assert!(
+        output.status.success(),
+        "CLI stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let info: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must contain only JSON");
+    assert_eq!(
+        info,
+        serde_json::json!({
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "simd_backend": active_simd_backend(),
+            "rayon_threads": 3,
+            "loopback_bind": true,
+            "loopback_bind_error": null,
         })
     );
 }

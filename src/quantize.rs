@@ -14,6 +14,22 @@
 
 use half::f16;
 
+/// Return the SIMD backend selected by the runtime CPU feature detection.
+pub fn active_simd_backend() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            return "avx2";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return "neon";
+    }
+    #[allow(unreachable_code)]
+    "scalar"
+}
+
 /// Symmetric signed INT8 quantization result.
 #[derive(Debug, Clone)]
 pub struct Int8Tensor {
@@ -193,7 +209,7 @@ unsafe fn dequantize_int8_slice_neon(data: &[i8], scale: f32, out: &mut [f32]) {
 fn dequantize_int8_slice(data: &[i8], scale: f32, out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if active_simd_backend() == "avx2" {
             // SAFETY: AVX2 support was verified at runtime and slice bounds match.
             unsafe { dequantize_int8_slice_avx2(data, scale, out) };
             return;
@@ -446,7 +462,7 @@ unsafe fn dequantize_int4_block_neon(
 fn dequantize_int4_block(packed_bytes: &[u8], elem_len: usize, scale: f32, out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if active_simd_backend() == "avx2" {
             // SAFETY: AVX2 support was verified at runtime and slice bounds match.
             unsafe { dequantize_int4_block_avx2(packed_bytes, elem_len, scale, out) };
             return;
