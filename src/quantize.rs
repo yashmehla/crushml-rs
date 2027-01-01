@@ -404,7 +404,7 @@ unsafe fn dequantize_int4_block_neon(
         );
         let f1 = vmaxq_f32(
             vminq_f32(
-                vmulq_n_f32(vcvtq_f32_s32(vget_high_s16(first8_s16)), scale),
+                vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(first8_s16))), scale),
                 vmax,
             ),
             vmin,
@@ -418,7 +418,7 @@ unsafe fn dequantize_int4_block_neon(
         );
         let f3 = vmaxq_f32(
             vminq_f32(
-                vmulq_n_f32(vcvtq_f32_s32(vget_high_s16(second8_s16)), scale),
+                vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(second8_s16))), scale),
                 vmax,
             ),
             vmin,
