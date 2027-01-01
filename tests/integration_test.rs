@@ -2317,3 +2317,52 @@ fn test_sharded_checkpoint_mmap_matches_streaming() {
     // Confirm mapped shard handles were released (Windows file locking).
     assert!(fs::remove_dir_all(&checkpoint).is_ok());
 }
+
+#[test]
+fn test_cli_bench_json_and_validation() {
+    let bin = env!("CARGO_BIN_EXE_crushml");
+
+    let ok = Command::new(bin)
+        .args(["bench", "--size-mb", "1", "--iters", "2", "--json"])
+        .output()
+        .expect("run crushml bench --json");
+    assert!(
+        ok.status.success(),
+        "bench failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&ok.stdout).expect("valid bench JSON output");
+    assert_eq!(json["size_mb"], 1);
+    assert_eq!(json["iters"], 2);
+    let variants: Vec<&str> = json["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .map(|r| r["variant"].as_str().expect("variant string"))
+        .collect();
+    assert_eq!(
+        variants,
+        vec!["fp16", "int8_tensor", "int8_channel", "int4_packed"]
+    );
+    for row in json["results"].as_array().unwrap() {
+        assert!(row["encode_mb_s"].as_f64().unwrap() >= 0.0);
+        assert!(row["encode_p50_ms"].as_f64().unwrap() >= 0.0);
+        assert!(row["decode_mb_s"].as_f64().unwrap() >= 0.0);
+        assert!(row["decode_p50_ms"].as_f64().unwrap() >= 0.0);
+    }
+
+    let bad_size = Command::new(bin)
+        .args(["bench", "--size-mb", "0", "--iters", "2"])
+        .output()
+        .expect("run crushml bench --size-mb 0");
+    assert_eq!(bad_size.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_size.stderr).contains("--size-mb"));
+
+    let bad_iters = Command::new(bin)
+        .args(["bench", "--size-mb", "1", "--iters", "0"])
+        .output()
+        .expect("run crushml bench --iters 0");
+    assert_eq!(bad_iters.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_iters.stderr).contains("--iters"));
+}
