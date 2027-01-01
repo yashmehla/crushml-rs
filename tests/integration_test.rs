@@ -319,3 +319,156 @@ fn test_diff_compares_decodable_integer_values() {
     assert_eq!(rows[0]["cosine_similarity"], -1.0);
     assert_eq!(rows[0]["max_abs_diff"], 3.0);
 }
+
+#[test]
+fn test_quantize_degenerate_shapes_fp16_int8_int4() {
+    let cases: [(&str, Vec<usize>, Vec<f32>); 5] = [
+        ("all_zero", vec![4, 4], vec![0.0; 16]),
+        ("single_element", vec![1], vec![0.42]),
+        ("single_zero", vec![1], vec![0.0]),
+        (
+            "odd_length",
+            vec![3, 5],
+            (0..15).map(|i| (i as f32 - 7.0) * 0.25).collect(),
+        ),
+        (
+            "large_magnitude",
+            vec![2, 3],
+            vec![1e10, -1e10, 1e30, -1e30, f32::MAX, -f32::MAX],
+        ),
+    ];
+
+    for (label, shape, weights) in cases {
+        let fp16_b = quantize_fp16_bytes(&weights);
+        let fp16_r = dequantize_fp16_bytes(&fp16_b);
+        assert_eq!(fp16_r.len(), weights.len(), "{label} fp16 len");
+        assert!(
+            fp16_r.iter().all(|v| v.is_finite()),
+            "{label} fp16 produced non-finite value"
+        );
+        assert!(cosine_similarity(&weights, &fp16_r).is_finite());
+
+        for per_ch in [false, true] {
+            let q8 = quantize_int8_symmetric(&weights, &shape, per_ch);
+            let r8 = dequantize_int8(&q8, &shape);
+            assert_eq!(r8.len(), weights.len(), "{label} int8 len");
+            assert!(
+                r8.iter().all(|v| v.is_finite()),
+                "{label} int8 (per_ch={per_ch}) produced non-finite value"
+            );
+            assert!(cosine_similarity(&weights, &r8).is_finite());
+        }
+
+        let q4 = quantize_int4_packed(&weights, 32);
+        let r4 = dequantize_int4_packed(&q4, 32);
+        assert_eq!(r4.len(), weights.len(), "{label} int4 len");
+        assert!(
+            r4.iter().all(|v| v.is_finite()),
+            "{label} int4 produced non-finite value"
+        );
+        assert!(cosine_similarity(&weights, &r4).is_finite());
+    }
+}
+
+#[test]
+fn test_results_json_schema_roundtrip_and_nan_inf_safety() {
+    let dir = TempDir::new("crushml_degenerate_roundtrip");
+
+    let scenarios: [(&str, Vec<TensorData>); 4] = [
+        (
+            "all_zero",
+            vec![
+                TensorData::from_f32("layer1.weight", vec![4, 4], &[0.0; 16]),
+                TensorData::from_f32("layer1.bias", vec![4], &[0.0; 4]),
+            ],
+        ),
+        (
+            "single_element",
+            vec![TensorData::from_f32("scalar.weight", vec![1], &[0.75])],
+        ),
+        (
+            "odd_length",
+            vec![
+                TensorData::from_f32(
+                    "odd.weight",
+                    vec![3, 5],
+                    &(0..15).map(|i| (i as f32 - 7.0) * 0.1).collect::<Vec<_>>(),
+                ),
+                TensorData::from_f32("odd.bias", vec![3], &[0.1, -0.2, 0.3]),
+            ],
+        ),
+        (
+            "large_magnitude",
+            vec![
+                TensorData::from_f32(
+                    "huge.weight",
+                    vec![2, 3],
+                    &[1e10, -1e10, 1e30, -1e30, f32::MAX, -f32::MAX],
+                ),
+                TensorData::from_f32("huge.bias", vec![2], &[1e20, -1e20]),
+            ],
+        ),
+    ];
+
+    for (name, tensors) in scenarios {
+        let model_path = dir.path().join(format!("{name}.safetensors"));
+        write_safetensors(&model_path, &tensors, None).unwrap();
+
+        let out_dir = dir.path().join(format!("out_{name}"));
+        let res = run_crush(&CrushConfig {
+            model_path: Some(model_path),
+            output_dir: out_dir,
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("run_crush failed on {name}: {e}"));
+
+        let json_str = fs::read_to_string(&res.results_path)
+            .unwrap_or_else(|e| panic!("failed to read results.json for {name}: {e}"));
+        assert!(
+            !json_str.contains("NaN") && !json_str.contains("Infinity"),
+            "{name} results.json contains NaN or Infinity: {json_str}"
+        );
+
+        let parsed: CrushResult = serde_json::from_str(&json_str)
+            .unwrap_or_else(|e| panic!("CrushResult roundtrip failed for {name}: {e}"));
+
+        assert_eq!(parsed.run_id, res.run_id);
+        assert_eq!(parsed.variants.len(), 5);
+        assert!(parsed.baseline_size_kb.is_finite());
+        assert!(parsed.best_size_kb.is_finite());
+        assert!(parsed.compression_ratio.is_finite());
+
+        for v in &parsed.variants {
+            assert!(
+                v.size_kb.is_finite(),
+                "{name} {} size_kb non-finite",
+                v.variant
+            );
+            assert!(
+                v.size_reduction_pct.is_finite(),
+                "{name} {} size_reduction_pct non-finite",
+                v.variant
+            );
+            assert!(
+                v.cosine_sim.is_finite(),
+                "{name} {} cosine_sim non-finite",
+                v.variant
+            );
+            assert!(
+                v.max_abs_diff.is_finite(),
+                "{name} {} max_abs_diff non-finite",
+                v.variant
+            );
+            assert!(
+                v.p50_ms.is_finite(),
+                "{name} {} p50_ms non-finite",
+                v.variant
+            );
+            assert!(
+                v.p95_ms.is_finite(),
+                "{name} {} p95_ms non-finite",
+                v.variant
+            );
+        }
+    }
+}

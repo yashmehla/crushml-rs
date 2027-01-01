@@ -30,11 +30,26 @@ pub struct Int4PackedTensor {
     pub len: usize,
 }
 
+fn sanitize_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        0.0
+    } else if x == f32::INFINITY {
+        f32::MAX
+    } else if x == f32::NEG_INFINITY {
+        f32::MIN
+    } else {
+        x
+    }
+}
+
 /// Convert `f32` weights to IEEE 754 `f16` raw little-endian bytes.
 pub fn quantize_fp16_bytes(weights: &[f32]) -> Vec<u8> {
+    let f16_max = f16::MAX.to_f32();
+    let f16_min = f16::MIN.to_f32();
     let mut out = Vec::with_capacity(weights.len() * 2);
     for &w in weights {
-        out.extend_from_slice(&f16::from_f32(w).to_le_bytes());
+        let clamped = sanitize_f32(w).clamp(f16_min, f16_max);
+        out.extend_from_slice(&f16::from_f32(clamped).to_le_bytes());
     }
     out
 }
@@ -56,11 +71,19 @@ pub fn quantize_int8_symmetric(weights: &[f32], shape: &[usize], per_channel: bo
         let mut scales = Vec::with_capacity(rows);
         for r in 0..rows {
             let slice = &weights[r * cols..(r + 1) * cols];
-            let max_abs = slice.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
-            let scale = if max_abs > 1e-8 { max_abs / 127.0 } else { 1.0 };
+            let max_abs = slice
+                .iter()
+                .map(|&x| sanitize_f32(x).abs())
+                .fold(0.0_f32, f32::max);
+            let scale = if max_abs > 1e-8 && max_abs.is_finite() {
+                max_abs / 127.0
+            } else {
+                1.0
+            };
             scales.push(scale);
             for &x in slice {
-                data.push((x / scale).round().clamp(-127.0, 127.0) as i8);
+                let clean = sanitize_f32(x);
+                data.push((clean / scale).round().clamp(-127.0, 127.0) as i8);
             }
         }
         return Int8Tensor {
@@ -70,11 +93,18 @@ pub fn quantize_int8_symmetric(weights: &[f32], shape: &[usize], per_channel: bo
         };
     }
 
-    let max_abs = weights.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
-    let scale = if max_abs > 1e-8 { max_abs / 127.0 } else { 1.0 };
+    let max_abs = weights
+        .iter()
+        .map(|&x| sanitize_f32(x).abs())
+        .fold(0.0_f32, f32::max);
+    let scale = if max_abs > 1e-8 && max_abs.is_finite() {
+        max_abs / 127.0
+    } else {
+        1.0
+    };
     let data = weights
         .iter()
-        .map(|&x| (x / scale).round().clamp(-127.0, 127.0) as i8)
+        .map(|&x| (sanitize_f32(x) / scale).round().clamp(-127.0, 127.0) as i8)
         .collect();
     Int8Tensor {
         data,
@@ -90,13 +120,18 @@ pub fn dequantize_int8(q: &Int8Tensor, shape: &[usize]) -> Vec<f32> {
         let mut out = Vec::with_capacity(q.data.len());
         for (r, &scale) in q.scales.iter().enumerate() {
             for &v in &q.data[r * cols..(r + 1) * cols] {
-                out.push((v as f32) * scale);
+                let val =
+                    ((v as f64) * (scale as f64)).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                out.push(val);
             }
         }
         return out;
     }
-    let scale = q.scales.first().copied().unwrap_or(1.0);
-    q.data.iter().map(|&v| (v as f32) * scale).collect()
+    let scale = q.scales.first().copied().unwrap_or(1.0) as f64;
+    q.data
+        .iter()
+        .map(|&v| ((v as f64) * scale).clamp(f32::MIN as f64, f32::MAX as f64) as f32)
+        .collect()
 }
 
 /// Quantize `weights` into signed 4-bit nibbles (`-7..=7`) packed 2 values per byte.
@@ -106,11 +141,19 @@ pub fn quantize_int4_packed(weights: &[f32], block_size: usize) -> Int4PackedTen
     let mut q_vals = Vec::with_capacity(weights.len());
 
     for chunk in weights.chunks(bs) {
-        let max_abs = chunk.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
-        let scale = if max_abs > 1e-8 { max_abs / 7.0 } else { 1.0 };
+        let max_abs = chunk
+            .iter()
+            .map(|&x| sanitize_f32(x).abs())
+            .fold(0.0_f32, f32::max);
+        let scale = if max_abs > 1e-8 && max_abs.is_finite() {
+            max_abs / 7.0
+        } else {
+            1.0
+        };
         scales.push(scale);
         for &x in chunk {
-            let q = (x / scale).round().clamp(-7.0, 7.0) as i8;
+            let clean = sanitize_f32(x);
+            let q = (clean / scale).round().clamp(-7.0, 7.0) as i8;
             q_vals.push((q + 8) as u8);
         }
     }
@@ -136,14 +179,14 @@ pub fn dequantize_int4_packed(q: &Int4PackedTensor, block_size: usize) -> Vec<f3
         let i0 = idx * 2;
         if i0 < q.len {
             let v0 = ((byte & 0x0F) as i8) - 8;
-            let s0 = q.scales[i0 / bs];
-            out.push((v0 as f32) * s0);
+            let s0 = q.scales[i0 / bs] as f64;
+            out.push(((v0 as f64) * s0).clamp(f32::MIN as f64, f32::MAX as f64) as f32);
         }
         let i1 = i0 + 1;
         if i1 < q.len {
             let v1 = (((byte >> 4) & 0x0F) as i8) - 8;
-            let s1 = q.scales[i1 / bs];
-            out.push((v1 as f32) * s1);
+            let s1 = q.scales[i1 / bs] as f64;
+            out.push(((v1 as f64) * s1).clamp(f32::MIN as f64, f32::MAX as f64) as f32);
         }
     }
     out
@@ -151,8 +194,23 @@ pub fn dequantize_int4_packed(q: &Int4PackedTensor, block_size: usize) -> Vec<f3
 
 /// Compute cosine similarity between two equal-length slices.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    let (dot, denom) = cosine_terms(a, b);
-    dot / denom.max(1e-12)
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = sanitize_f32(x) as f64;
+        let yf = sanitize_f32(y) as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    let sim = dot / denom.max(1e-12);
+    if sim.is_finite() {
+        sim.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Return the dot product and norm product before applying a denominator floor.
