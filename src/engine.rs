@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -370,11 +370,58 @@ fn make_run_id() -> String {
     format!("run-{secs}")
 }
 
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => normalized.push(component.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path)
+        .map(strip_verbatim_prefix)
+        .unwrap_or_else(|_| lexical_normalize(path))
+}
+
 /// Execute the Rust quantization & benchmarking sweep.
 pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     let run_id = make_run_id();
     let run_dir = config.output_dir.join(&run_id);
     fs::create_dir_all(&run_dir).map_err(|e| format!("Cannot create output dir: {e}"))?;
+    let run_dir = normalize_path(&run_dir);
 
     let (source_label, mut source) = if config.demo {
         (
@@ -387,7 +434,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             .as_ref()
             .ok_or_else(|| "Provide a .safetensors path or pass --demo".to_string())?;
         (
-            p.display().to_string(),
+            normalize_path(p).display().to_string(),
             TensorSource::File(SafetensorsReader::open(p)?),
         )
     };
@@ -730,7 +777,8 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes_kb, format_params};
+    use super::{format_bytes_kb, format_params, lexical_normalize, normalize_path};
+    use std::path::Path;
 
     #[test]
     fn test_format_bytes_kb() {
@@ -747,5 +795,26 @@ mod tests {
         assert_eq!(format_params(1_500), "1.50K");
         assert_eq!(format_params(22_713_728), "22.71M");
         assert_eq!(format_params(1_250_000_000), "1.25B");
+    }
+
+    #[test]
+    fn test_lexical_normalize_removes_dot_and_parent_components() {
+        let normalized = lexical_normalize(Path::new("./foo/../bar/./baz"));
+        assert!(normalized.is_absolute());
+        assert!(normalized.ends_with(Path::new("bar").join("baz")));
+        assert!(!normalized.components().any(|c| matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )));
+    }
+
+    #[test]
+    fn test_normalize_path_resolves_relative_existing_path() {
+        let normalized = normalize_path(Path::new("."));
+        assert!(normalized.is_absolute());
+        assert!(!normalized.components().any(|c| matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )));
     }
 }

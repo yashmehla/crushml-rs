@@ -201,6 +201,12 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
+fn format_open_failure_notice(url: &str, err: &dyn std::fmt::Display) -> String {
+    format!(
+        "Warning: could not open browser automatically ({err}). Open {url} manually in your browser."
+    )
+}
+
 /// Serve the `crushml` local studio UI over HTTP.
 pub fn serve_dashboard(results_path: &Path, port: u16, open_browser: bool) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
@@ -208,7 +214,9 @@ pub fn serve_dashboard(results_path: &Path, port: u16, open_browser: bool) -> Re
     let url = format!("http://{addr}");
     println!("crushml studio listening at {url} (Ctrl+C to stop)");
     if open_browser {
-        let _ = open::that(&url);
+        if let Err(err) = open::that(&url) {
+            eprintln!("{}", format_open_failure_notice(&url, &err));
+        }
     }
 
     for req in server.incoming_requests() {
@@ -240,4 +248,17 @@ pub fn serve_dashboard(results_path: &Path, port: u16, open_browser: bool) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_open_failure_notice;
+
+    #[test]
+    fn test_format_open_failure_notice_includes_url_and_error() {
+        let notice = format_open_failure_notice("http://127.0.0.1:8787", &"no DISPLAY set");
+        assert!(notice.contains("http://127.0.0.1:8787"));
+        assert!(notice.contains("no DISPLAY set"));
+        assert!(notice.to_lowercase().contains("manually"));
+    }
 }

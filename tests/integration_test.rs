@@ -147,7 +147,25 @@ fn test_cli_demo_json_stdout() {
     assert!(Path::new(&result.best_artifact_path).is_file());
 
     let results_path = Path::new(&result.results_path);
-    assert!(results_path.starts_with(dir.path()));
+    let expected_dir = {
+        let p = fs::canonicalize(dir.path()).expect("canonicalize output dir");
+        #[cfg(windows)]
+        {
+            let s = p.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{rest}"))
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(rest)
+            } else {
+                p
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            p
+        }
+    };
+    assert!(results_path.starts_with(&expected_dir));
     let saved_result: serde_json::Value =
         serde_json::from_slice(&fs::read(results_path).expect("read results.json"))
             .expect("parse results.json");
@@ -571,4 +589,50 @@ fn test_streamed_outputs_match_in_memory_quantization() {
         );
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_run_crush_normalizes_relative_dot_paths_in_results_json() {
+    use std::path::Component;
+
+    let dir = TempDir::new("crushml_norm_paths");
+    let dot_out = dir.path().join("sub").join("..").join(".").join("out");
+    let model_path = dir.path().join("model.safetensors");
+    let weights = TensorData::from_f32("proj.weight", vec![4, 8], &[0.1; 32]);
+    write_safetensors(&model_path, &[weights], None).unwrap();
+    let dot_model = dir.path().join("sub").join("..").join("model.safetensors");
+
+    let res = run_crush(&CrushConfig {
+        model_path: Some(dot_model),
+        output_dir: dot_out,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let saved: CrushResult =
+        serde_json::from_slice(&fs::read(&res.results_path).expect("read results.json"))
+            .expect("parse results.json");
+
+    let mut all_paths = vec![
+        saved.source_model.as_str(),
+        saved.output_dir.as_str(),
+        saved.best_artifact_path.as_str(),
+        saved.rust_snippet_path.as_str(),
+        saved.ts_snippet_path.as_str(),
+        saved.report_path.as_str(),
+        saved.results_path.as_str(),
+    ];
+    for v in &saved.variants {
+        all_paths.push(v.artifact.as_str());
+    }
+
+    for p_str in all_paths {
+        let p = Path::new(p_str);
+        assert!(p.is_absolute(), "expected absolute path, got {p_str}");
+        assert!(
+            !p.components()
+                .any(|c| matches!(c, Component::CurDir | Component::ParentDir)),
+            "expected normalized path without dot segments, got {p_str}"
+        );
+    }
 }
