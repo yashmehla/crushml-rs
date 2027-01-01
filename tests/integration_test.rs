@@ -933,3 +933,242 @@ fn test_gguf_export_reader_roundtrip() {
         assert_eq!(position_ids.raw, raw_ids);
     }
 }
+
+/// Writes `shards` plus an index that lists them, and returns the checkpoint directory.
+fn write_sharded(dir: &Path, shards: &[(&str, Vec<TensorData>)]) -> PathBuf {
+    let checkpoint = dir.join("sharded");
+    fs::create_dir_all(&checkpoint).unwrap();
+    let mut weight_map = serde_json::Map::new();
+    for (file, tensors) in shards {
+        write_safetensors(&checkpoint.join(file), tensors, None).unwrap();
+        for t in tensors {
+            weight_map.insert(t.name.clone(), (*file).into());
+        }
+    }
+    write_index(&checkpoint, weight_map.into());
+    checkpoint
+}
+
+fn write_index(checkpoint: &Path, weight_map: serde_json::Value) {
+    let index = serde_json::json!({"metadata": {"total_size": 0}, "weight_map": weight_map});
+    fs::write(
+        checkpoint.join("model.safetensors.index.json"),
+        index.to_string(),
+    )
+    .unwrap();
+}
+
+const SHARD_1: &str = "model-00001-of-00002.safetensors";
+const SHARD_2: &str = "model-00002-of-00002.safetensors";
+
+/// A two-layer MLP plus an I64 tensor. Neighbours in name order sit in different shards.
+fn two_shards() -> [(&'static str, Vec<TensorData>); 2] {
+    let wave = |n: usize, step: f32| -> Vec<f32> {
+        (0..n).map(|i| (i as f32 * step).sin() * 0.4).collect()
+    };
+    let position_ids = TensorData {
+        name: "embeddings.position_ids".into(),
+        dtype: DType::I64,
+        shape: vec![1, 4],
+        raw: (0i64..4).flat_map(i64::to_le_bytes).collect(),
+    };
+    [
+        (
+            SHARD_1,
+            vec![
+                TensorData::from_f32("layer1.weight", vec![32, 16], &wave(512, 0.13)),
+                TensorData::from_f32("layer2.a_bias", vec![8], &wave(8, 0.9)),
+                position_ids,
+            ],
+        ),
+        (
+            SHARD_2,
+            vec![
+                TensorData::from_f32("layer1.z_bias", vec![32], &wave(32, 0.7)),
+                TensorData::from_f32("layer2.Weight", vec![8, 32], &wave(256, 0.21)),
+            ],
+        ),
+    ]
+}
+
+fn sweep(model: &Path, output_dir: PathBuf) -> Result<CrushResult, String> {
+    run_crush(&CrushConfig {
+        model_path: Some(model.to_path_buf()),
+        output_dir,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn test_sharded_checkpoint_matches_single_file_sweep() {
+    let dir = TempDir::new("crushml_sharded");
+    let shards = two_shards();
+    let checkpoint = write_sharded(dir.path(), &shards);
+    let index = checkpoint.join("model.safetensors.index.json");
+    let single_path = dir.path().join("single.safetensors");
+    let mut merged: Vec<TensorData> = shards.iter().flat_map(|(_, t)| t.clone()).collect();
+    merged.sort_by(|a, b| a.name.cmp(&b.name));
+    write_safetensors(&single_path, &merged, None).unwrap();
+
+    let single = sweep(&single_path, dir.path().join("out_single")).unwrap();
+    assert!(
+        single.variants[0].accuracy.is_some(),
+        "the MLP probe should run so that layers spanning two shards are covered"
+    );
+    let shard_bytes: u64 = [SHARD_1, SHARD_2]
+        .iter()
+        .map(|f| fs::metadata(checkpoint.join(f)).unwrap().len())
+        .sum();
+    let shard_kb = (shard_bytes as f64 / 1024.0 * 100.0).round() / 100.0;
+
+    for (input, out) in [(&checkpoint, "out_dir"), (&index, "out_index")] {
+        let sharded = sweep(input, dir.path().join(out)).unwrap();
+        assert_eq!(sharded.tensor_count, 5);
+        assert_eq!(sharded.total_params, 512 + 8 + 4 + 32 + 256);
+        assert_eq!(sharded.baseline_size_kb, shard_kb);
+        assert_eq!(
+            fs::canonicalize(&sharded.variants[0].artifact).unwrap(),
+            fs::canonicalize(&index).unwrap()
+        );
+        for (a, b) in sharded.variants.iter().zip(&single.variants) {
+            assert_eq!(a.variant, b.variant);
+            assert_eq!(a.cosine_sim, b.cosine_sim, "{}", a.variant);
+            assert_eq!(a.max_abs_diff, b.max_abs_diff, "{}", a.variant);
+            assert_eq!(a.accuracy, b.accuracy, "{}", a.variant);
+            if a.variant != "fp32_baseline" {
+                assert!(
+                    fs::read(&a.artifact).unwrap() == fs::read(&b.artifact).unwrap(),
+                    "{} artifact differs from the single-file sweep",
+                    a.variant
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_sharded_checkpoint_in_gguf_export_and_diff() {
+    let dir = TempDir::new("crushml_sharded_other");
+    let shards = two_shards();
+    let checkpoint = write_sharded(dir.path(), &shards);
+
+    let export = crushml::engine::run_gguf_export(&CrushConfig {
+        model_path: Some(checkpoint.clone()),
+        output_dir: dir.path().join("out"),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(export.tensor_count, 5);
+
+    let single = dir.path().join("single.safetensors");
+    let merged: Vec<TensorData> = shards.iter().flat_map(|(_, t)| t.clone()).collect();
+    write_safetensors(&single, &merged, None).unwrap();
+    let rows = crushml::diff::diff_checkpoints(&single, &checkpoint).unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(rows
+        .iter()
+        .all(|r| r.status == "matched" && r.size_delta_bytes == 0));
+}
+
+#[test]
+fn test_sharded_checkpoint_errors() {
+    let dir = TempDir::new("crushml_sharded_errors");
+    let checkpoint = write_sharded(dir.path(), &two_shards());
+    let complete = serde_json::json!({
+        "layer1.weight": SHARD_1, "layer2.a_bias": SHARD_1, "embeddings.position_ids": SHARD_1,
+        "layer1.z_bias": SHARD_2, "layer2.Weight": SHARD_2,
+    });
+    let with = |name: &str, file: Option<&str>| {
+        let mut map = complete.clone();
+        match file {
+            Some(file) => map[name] = file.into(),
+            None => drop(map.as_object_mut().unwrap().remove(name)),
+        }
+        map
+    };
+    let outside = dir.path().join("outside.safetensors");
+    write_safetensors(
+        &outside,
+        &[TensorData::from_f32("x", vec![1], &[1.0])],
+        None,
+    )
+    .unwrap();
+
+    write_index(&checkpoint, complete.clone());
+    assert_eq!(read_safetensors(&checkpoint).unwrap().len(), 5);
+
+    for (weight_map, expected) in [
+        (
+            with("a.first", Some(SHARD_1)),
+            "does not contain tensor 'a.first'",
+        ),
+        (
+            with("z.last", Some(SHARD_2)),
+            "does not contain tensor 'z.last'",
+        ),
+        (
+            with("layer1.weight", None),
+            "contains tensor 'layer1.weight', but the index",
+        ),
+        (
+            with("layer2.Weight", None),
+            "contains tensor 'layer2.Weight', but the index",
+        ),
+        (
+            with("x", Some("model-00003.safetensors")),
+            "Shard 'model-00003.safetensors': Failed to read",
+        ),
+        (
+            with("x", Some("../outside.safetensors")),
+            "in the same directory",
+        ),
+        (
+            with("x", Some(outside.to_str().unwrap())),
+            "in the same directory",
+        ),
+        (
+            with("x", Some("pytorch_model-00001.bin")),
+            "expected a .safetensors file",
+        ),
+        (serde_json::json!([]), "Invalid shard index"),
+    ] {
+        write_index(&checkpoint, weight_map);
+        let error = read_safetensors(&checkpoint).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    write_index(&checkpoint, serde_json::json!({}));
+    let error = sweep(&checkpoint, dir.path().join("out")).unwrap_err();
+    assert!(error.contains("0 tensors"), "{error}");
+
+    fs::remove_file(checkpoint.join("model.safetensors.index.json")).unwrap();
+    let error = sweep(&checkpoint, dir.path().join("out")).unwrap_err();
+    assert!(
+        error.contains("does not contain model.safetensors.index.json"),
+        "{error}"
+    );
+}
+
+/// The Hugging Face cache stores `snapshots/<rev>/<name>` as links to `blobs/<hash>`.
+#[cfg(unix)]
+#[test]
+fn test_sharded_checkpoint_in_hugging_face_cache_layout() {
+    let dir = TempDir::new("crushml_sharded_cache");
+    let blobs = write_sharded(dir.path(), &two_shards());
+    let snapshot = dir.path().join("snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    for (i, name) in [SHARD_1, SHARD_2, "model.safetensors.index.json"]
+        .iter()
+        .enumerate()
+    {
+        let blob = blobs.join(format!("blob{i}"));
+        fs::rename(blobs.join(name), &blob).unwrap();
+        std::os::unix::fs::symlink(&blob, snapshot.join(name)).unwrap();
+    }
+
+    let res = sweep(&snapshot, dir.path().join("out")).unwrap();
+
+    assert_eq!(res.tensor_count, 5);
+    let baseline = Path::new(&res.variants[0].artifact);
+    assert_eq!(read_safetensors(baseline).unwrap().len(), 5);
+}

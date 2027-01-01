@@ -35,7 +35,7 @@ enum Commands {
     },
     /// Quantize a .safetensors model (or --demo) across FP32, FP16, INT8, and INT4.
     Run {
-        /// Path to a .safetensors file (omit when passing --demo).
+        /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json (omit when passing --demo).
         model_path: Option<PathBuf>,
         /// Output directory for compressed artifacts and reports.
         #[arg(short, long, default_value = ".crushml")]

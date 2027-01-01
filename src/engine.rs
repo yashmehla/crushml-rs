@@ -13,7 +13,7 @@ use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crate::safetensors::{DType, SafetensorsReader, SafetensorsWriter, TensorData, TensorInfo};
+use crate::safetensors::{CheckpointReader, DType, SafetensorsWriter, TensorData, TensorInfo};
 
 /// Configuration for a `crushml` quantization sweep.
 #[derive(Debug, Clone)]
@@ -85,9 +85,9 @@ pub struct FlipRecord {
     pub variant: String,
 }
 
-/// Where tensors come from: a file read on demand, or the generated demo model.
+/// Where tensors come from: a checkpoint read on demand, or the generated demo model.
 enum TensorSource {
-    File(SafetensorsReader),
+    File(CheckpointReader),
     Memory(Vec<TensorData>),
 }
 
@@ -99,6 +99,14 @@ impl TensorSource {
                 .iter()
                 .map(|t| TensorInfo::new(&t.name, t.dtype.clone(), t.shape.clone(), t.raw.len()))
                 .collect(),
+        }
+    }
+
+    /// Size of the original weight files; the demo model has none.
+    fn size_bytes(&self) -> Result<u64, String> {
+        match self {
+            TensorSource::File(reader) => reader.size_bytes(),
+            TensorSource::Memory(_) => Ok(0),
         }
     }
 
@@ -416,6 +424,25 @@ fn normalize_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| lexical_normalize(path))
 }
 
+/// Absolute path reported as the `fp32_baseline` artifact.
+///
+/// The Hugging Face cache links an index to a blob with a hashed name. Following that
+/// link would lose the `.index.json` name and the shards next to it, so only the
+/// directory of an index is resolved.
+fn baseline_path(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if name.to_string_lossy().ends_with(".index.json") => {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            normalize_path(dir).join(name)
+        }
+        _ => normalize_path(path),
+    }
+}
+
 /// Execute the Rust quantization & benchmarking sweep.
 pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     let run_id = make_run_id();
@@ -434,11 +461,11 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             .model_path
             .as_ref()
             .ok_or_else(|| "Provide a .safetensors path or pass --demo".to_string())?;
-        let normalized = normalize_path(p);
+        let reader = CheckpointReader::open(p)?;
         (
-            normalized.display().to_string(),
-            Some(normalized),
-            TensorSource::File(SafetensorsReader::open(p)?),
+            normalize_path(p).display().to_string(),
+            Some(baseline_path(reader.path())),
+            TensorSource::File(reader),
         )
     };
 
@@ -462,7 +489,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             .sum::<usize>();
 
     // Each output's header is written first, so its tensors are declared here.
-    // When `!config.demo`, reuse the original input file as the `fp32_baseline`
+    // When `!config.demo`, reuse the original input (file or shard index) as the `fp32_baseline`
     // artifact instead of writing a duplicate `model_fp32.safetensors`.
     let paths: Vec<PathBuf> = VARIANTS
         .iter()
@@ -620,15 +647,9 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     }
     let sizes = writers
         .into_iter()
-        .enumerate()
-        .map(|(variant, writer)| match writer {
+        .map(|writer| match writer {
             Some(w) => w.finish(),
-            None => fs::metadata(&paths[variant]).map(|m| m.len()).map_err(|e| {
-                format!(
-                    "Cannot read baseline size for {}: {e}",
-                    paths[variant].display()
-                )
-            }),
+            None => source.size_bytes(),
         })
         .collect::<Result<Vec<u64>, String>>()?;
 

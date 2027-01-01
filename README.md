@@ -80,6 +80,9 @@ crushml run --demo --ui
 # Quantize any Hugging Face / Candle / PyTorch .safetensors file
 crushml run model.safetensors --ui
 
+# Sharded checkpoint: pass its directory or model.safetensors.index.json
+crushml run ./my-model/
+
 # Machine-readable JSON output for CI pipelines
 crushml run model.safetensors --json
 
@@ -111,7 +114,7 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 | Command | Purpose |
 | --- | --- |
 | `crushml info [--json]` | Print the crate version, build target OS and architecture, and Rayon thread count. |
-| `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file. Use `--demo` to omit the path. |
+| `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |
 
@@ -131,6 +134,20 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 `rayon_threads` (an integer). The Rayon count reflects the worker pool used by
 crushml, including a configured `RAYON_NUM_THREADS` value. The existing
 `crushml --version` flag still prints only the crate version.
+
+## Sharded checkpoints
+
+Large Hugging Face models are split into files such as `model-00001-of-00002.safetensors`, listed in
+`model.safetensors.index.json`. Pass the directory or any `*.index.json` file where a `.safetensors`
+path is accepted (`run`, `run --format gguf` and `diff`):
+
+    crushml run ./my-model/
+    crushml run ./my-model/model.safetensors.index.json
+
+- Metrics cover all shards together, and the baseline size is the sum of the shard files.
+- Each variant is written as one unsharded file.
+- Every shard must sit next to the index and hold exactly the tensors the index lists for it. Otherwise
+  the command stops with an error, which usually means an incomplete download.
 
 ## GGUF Export
 
@@ -219,7 +236,8 @@ results table, then either raise `--max-drop` or keep the baseline.
 **I get "Input file contains no floating-point weight tensors."**
 The file has no `F64`/`F32`/`F16`/`BF16` tensors to quantize, so there
 is nothing to sweep. Check that you pointed `crushml` at the model's
-weight file (for example `model.safetensors`), not a config or index file.
+weight file (for example `model.safetensors`) or a shard index
+(`model.safetensors.index.json`), not a config file.
 
 Still stuck? See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a
 problem, and [ROADMAP.md](ROADMAP.md) for what is planned next.

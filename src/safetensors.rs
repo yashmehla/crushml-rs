@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
@@ -257,9 +257,146 @@ impl SafetensorsReader {
     }
 }
 
-/// Parse a whole `.safetensors` file from disk.
+/// Name of the manifest Hugging Face writes next to sharded weights.
+const INDEX_FILE_NAME: &str = "model.safetensors.index.json";
+
+#[derive(Deserialize)]
+struct ShardIndex {
+    /// Tensor name to the file that holds it, relative to the index.
+    weight_map: BTreeMap<String, String>,
+}
+
+/// A checkpoint stored in one `.safetensors` file or split across several shards.
+///
+/// Shards are presented as a single list of tensors in name order, the same
+/// order an unsharded file has, and are still read one tensor at a time.
+pub struct CheckpointReader {
+    /// The `.safetensors` file, or the index of a sharded checkpoint.
+    path: PathBuf,
+    shards: Vec<SafetensorsReader>,
+    /// Tensors of all shards in name order.
+    pub tensors: Vec<TensorInfo>,
+    /// (shard, position in that shard) of each tensor, parallel to `tensors`.
+    locations: Vec<(usize, usize)>,
+}
+
+impl CheckpointReader {
+    /// Open a `.safetensors` file, a `*.index.json` shard index, or a directory
+    /// that contains `model.safetensors.index.json`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let path = if path.is_dir() {
+            let index = path.join(INDEX_FILE_NAME);
+            if !index.is_file() {
+                return Err(format!(
+                    "Directory {} does not contain {INDEX_FILE_NAME}",
+                    path.display()
+                ));
+            }
+            index
+        } else {
+            path.to_path_buf()
+        };
+        if path.to_string_lossy().ends_with(".index.json") {
+            return Self::open_sharded(path);
+        }
+        let reader = SafetensorsReader::open(&path)?;
+        Ok(Self {
+            path,
+            tensors: reader.tensors.clone(),
+            locations: (0..reader.tensors.len()).map(|i| (0, i)).collect(),
+            shards: vec![reader],
+        })
+    }
+
+    fn open_sharded(path: PathBuf) -> Result<Self, String> {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let index: ShardIndex = serde_json::from_str(&text)
+            .map_err(|e| format!("Invalid shard index {}: {e}", path.display()))?;
+
+        let mut names_by_file: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, file) in &index.weight_map {
+            names_by_file.entry(file).or_default().push(name);
+        }
+
+        let mut shards = Vec::with_capacity(names_by_file.len());
+        let mut entries = Vec::with_capacity(index.weight_map.len());
+        for (file, names) in names_by_file {
+            // An index comes with a downloaded model, so it must not reach outside its own folder.
+            let inside = Path::new(file)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)));
+            if !inside || !file.ends_with(".safetensors") {
+                return Err(format!(
+                    "Shard index {} references '{file}', expected a .safetensors file in the same directory",
+                    path.display()
+                ));
+            }
+            let shard = SafetensorsReader::open(&path.with_file_name(file))
+                .map_err(|e| format!("Shard '{file}': {e}"))?;
+            // Both lists are in name order.
+            let mut listed = names.into_iter().peekable();
+            for (position, info) in shard.tensors.iter().enumerate() {
+                if listed.next_if_eq(&info.name.as_str()).is_none() {
+                    // Either the shard lacks the next listed tensor or has one that is not listed.
+                    if let Some(missing) = listed.next_if(|name| *name < info.name.as_str()) {
+                        return Err(missing_tensor(file, missing));
+                    }
+                    return Err(format!(
+                        "Shard '{file}' contains tensor '{}', but the index does not list it there",
+                        info.name
+                    ));
+                }
+                entries.push((info.clone(), (shards.len(), position)));
+            }
+            if let Some(missing) = listed.next() {
+                return Err(missing_tensor(file, missing));
+            }
+            shards.push(shard);
+        }
+        entries.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+        let (tensors, locations) = entries.into_iter().unzip();
+        Ok(Self {
+            path,
+            shards,
+            tensors,
+            locations,
+        })
+    }
+
+    /// The `.safetensors` file, or the index of a sharded checkpoint.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Size of the weight files on disk, summed over all shards.
+    pub fn size_bytes(&self) -> Result<u64, String> {
+        self.shards
+            .iter()
+            .map(|shard| {
+                let metadata = shard.file.metadata();
+                metadata
+                    .map(|m| m.len())
+                    .map_err(|e| format!("Cannot read size of {}: {e}", shard.path.display()))
+            })
+            .sum()
+    }
+
+    /// Read the data of `tensors[index]`.
+    pub fn read(&mut self, index: usize) -> Result<TensorData, String> {
+        let (shard, position) = self.locations[index];
+        self.shards[shard].read(position)
+    }
+}
+
+fn missing_tensor(file: &str, name: &str) -> String {
+    format!("Shard '{file}' does not contain tensor '{name}' listed in the index")
+}
+
+/// Read a whole checkpoint from disk: a `.safetensors` file, or a sharded one
+/// given as its index or directory (see [`CheckpointReader::open`]).
 pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
-    let mut reader = SafetensorsReader::open(path)?;
+    let mut reader = CheckpointReader::open(path)?;
     (0..reader.tensors.len()).map(|i| reader.read(i)).collect()
 }
 
