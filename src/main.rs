@@ -5,9 +5,10 @@ use std::process;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
-use crushml::diff::diff_checkpoints;
+use crushml::diff::diff_checkpoints_filtered;
 use crushml::engine::{
-    format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export, CrushConfig,
+    format_bytes_kb, format_params, run_crush_filtered, run_crush_mmap, run_gguf_export,
+    CrushConfig,
 };
 use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
@@ -73,6 +74,12 @@ enum Commands {
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
         #[arg(long, default_value_t = 0.015)]
         max_drop: f64,
+        /// Only include tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "include", value_name = "PATTERN")]
+        include: Vec<String>,
+        /// Exclude tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "exclude", value_name = "PATTERN")]
+        exclude: Vec<String>,
         /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
         #[arg(long)]
         int4_clip_search: bool,
@@ -104,6 +111,12 @@ enum Commands {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
+        /// Only include tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "include", value_name = "PATTERN")]
+        include: Vec<String>,
+        /// Exclude tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "exclude", value_name = "PATTERN")]
+        exclude: Vec<String>,
     },
     /// Benchmark FP16, INT8, and INT4 encode/decode throughput (MB/s and median latency).
     Bench {
@@ -279,6 +292,8 @@ fn main() {
             output,
             format,
             max_drop,
+            include,
+            exclude,
             int4_clip_search,
             demo,
             threads,
@@ -332,6 +347,13 @@ fn main() {
                     process::exit(2);
                 }
 
+                if !include.is_empty() || !exclude.is_empty() {
+                    eprintln!(
+                        "Error: --include/--exclude are only supported for the safetensors sweep"
+                    );
+                    process::exit(2);
+                }
+
                 let result = match run_gguf_export(&cfg) {
                     Ok(result) => result,
                     Err(error) => {
@@ -365,7 +387,7 @@ fn main() {
                     // otherwise.
                     unsafe { run_crush_mmap(&cfg) }
                 } else {
-                    run_crush(&cfg)
+                    run_crush_filtered(&cfg, &include, &exclude)
                 }
             };
             let result = match threads {
@@ -440,11 +462,14 @@ fn main() {
             baseline,
             candidate,
             json,
+            include,
+            exclude,
         } => {
-            let rows = diff_checkpoints(&baseline, &candidate).unwrap_or_else(|e| {
-                eprintln!("Error: {e}");
-                process::exit(1);
-            });
+            let rows = diff_checkpoints_filtered(&baseline, &candidate, &include, &exclude)
+                .unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows).unwrap());
             } else {

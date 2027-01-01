@@ -517,6 +517,16 @@ fn write_new_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String>
 
 /// Execute the Rust quantization & benchmarking sweep using the default streaming reader.
 pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
+    run_crush_filtered(config, &[], &[])
+}
+
+/// Like [`run_crush`], keeping only tensors whose names pass the
+/// include/exclude wildcard filters.
+pub fn run_crush_filtered(
+    config: &CrushConfig,
+    includes: &[String],
+    excludes: &[String],
+) -> Result<CrushResult, String> {
     let (source_label, baseline_model_path, source) = if config.demo {
         (
             "demo_mlp_safetensors (64-256-128-8)".to_string(),
@@ -535,7 +545,14 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             TensorSource::File(reader),
         )
     };
-    run_crush_with_source(config, source_label, baseline_model_path, source)
+    run_crush_with_source(
+        config,
+        source_label,
+        baseline_model_path,
+        source,
+        includes,
+        excludes,
+    )
 }
 
 /// Execute the Rust quantization & benchmarking sweep using a memory-mapped input reader.
@@ -563,6 +580,8 @@ pub unsafe fn run_crush_mmap(config: &CrushConfig) -> Result<CrushResult, String
         normalize_path(p).display().to_string(),
         Some(baseline_path(reader.path())),
         TensorSource::File(reader),
+        &[],
+        &[],
     )
 }
 
@@ -571,6 +590,8 @@ fn run_crush_with_source(
     source_label: String,
     baseline_model_path: Option<PathBuf>,
     mut source: TensorSource,
+    includes: &[String],
+    excludes: &[String],
 ) -> Result<CrushResult, String> {
     let (run_id, run_dir) = create_run_dir(&config.output_dir)?;
     let run_dir = normalize_path(&run_dir);
@@ -579,8 +600,15 @@ fn run_crush_with_source(
     if infos.is_empty() {
         return Err("Input file contains 0 tensors.".into());
     }
-    let (floats, passthrough): (Vec<usize>, Vec<usize>) =
-        (0..infos.len()).partition(|&i| infos[i].dtype.is_float());
+    let selected: Vec<usize> = (0..infos.len())
+        .filter(|&i| crate::diff::tensor_matches_filters(&infos[i].name, includes, excludes))
+        .collect();
+    if selected.is_empty() {
+        return Err("No tensors matched the include/exclude filters.".into());
+    }
+    let (floats, passthrough): (Vec<usize>, Vec<usize>) = selected
+        .into_iter()
+        .partition(|&i| infos[i].dtype.is_float());
     if floats.is_empty() {
         return Err("Input file contains no floating-point weight tensors.".into());
     }
@@ -900,7 +928,7 @@ fn run_crush_with_source(
         source_model: source_label,
         backend: "rust-safetensors".to_string(),
         rayon_threads: Some(rayon::current_num_threads()),
-        tensor_count: infos.len(),
+        tensor_count: floats.len() + passthrough.len(),
         total_params,
         recommended_variant: best.variant.clone(),
         baseline_size_kb: baseline_kb,
