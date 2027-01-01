@@ -471,6 +471,8 @@ fn test_results_json_schema_roundtrip_and_nan_inf_safety() {
             );
         }
     }
+}
+
 /// Writes every variant from tensors held in memory, the way the sweep did
 /// before it streamed, and checks the streamed files against them.
 #[test]
