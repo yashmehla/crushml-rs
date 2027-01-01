@@ -60,6 +60,9 @@ pub struct CrushResult {
     pub run_id: String,
     pub source_model: String,
     pub backend: String,
+    /// Worker count of the Rayon pool used for this run; absent in older reports.
+    #[serde(default)]
+    pub rayon_threads: Option<usize>,
     pub tensor_count: usize,
     pub total_params: usize,
     pub recommended_variant: String,
@@ -764,6 +767,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         run_id,
         source_model: source_label,
         backend: "rust-safetensors".to_string(),
+        rayon_threads: Some(rayon::current_num_threads()),
         tensor_count: infos.len(),
         total_params,
         recommended_variant: best.variant.clone(),

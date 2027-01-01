@@ -174,6 +174,125 @@ fn test_cli_demo_json_stdout() {
 }
 
 #[test]
+fn test_cli_run_threads_json() {
+    for (flag, count) in [("--threads", "1"), ("-j", "3")] {
+        let dir = TempDir::new("crushml_cli_threads");
+        let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .args(["run", "--demo", "--json", flag, count, "--output"])
+            .arg(dir.path())
+            .env("RAYON_NUM_THREADS", "2")
+            .output()
+            .expect("run crushml CLI");
+        assert!(
+            output.status.success(),
+            "CLI stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("stdout must contain only JSON");
+        assert_eq!(result["rayon_threads"], count.parse::<usize>().unwrap());
+        assert_eq!(result["variants"].as_array().unwrap().len(), 5);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(result["results_path"].as_str().unwrap()).unwrap())
+                .expect("parse results.json");
+        assert_eq!(result, saved);
+    }
+}
+
+#[test]
+fn test_cli_run_default_threads_respects_environment() {
+    let dir = TempDir::new("crushml_cli_threads_default");
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--json", "--output"])
+        .arg(dir.path())
+        .env("RAYON_NUM_THREADS", "2")
+        .output()
+        .expect("run crushml CLI");
+    assert!(
+        output.status.success(),
+        "CLI stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["rayon_threads"], 2);
+}
+
+#[test]
+fn test_run_result_preserves_legacy_reports_and_scoped_pool() {
+    let dir = TempDir::new("crushml_scoped_pool");
+    let cfg = CrushConfig {
+        output_dir: dir.path().to_path_buf(),
+        demo: true,
+        ..Default::default()
+    };
+    let global_threads = rayon::current_num_threads();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let result = pool.install(|| run_crush(&cfg)).unwrap();
+    assert_eq!(result.rayon_threads, Some(1));
+    assert_eq!(rayon::current_num_threads(), global_threads);
+
+    let mut old_report = serde_json::to_value(result).unwrap();
+    old_report.as_object_mut().unwrap().remove("rayon_threads");
+    let parsed: CrushResult = serde_json::from_value(old_report).unwrap();
+    assert_eq!(parsed.rayon_threads, None);
+}
+
+#[test]
+fn test_cli_run_threads_text_summary() {
+    let dir = TempDir::new("crushml_cli_threads_text");
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "-j", "1", "--output"])
+        .arg(dir.path())
+        .env("RAYON_NUM_THREADS", "2")
+        .output()
+        .expect("run crushml CLI");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Rayon threads: 1"));
+}
+
+#[test]
+fn test_cli_run_threads_rejects_zero() {
+    let dir = TempDir::new("crushml_cli_threads_invalid");
+    for flag in ["--threads", "-j"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .args(["run", "--demo", flag, "0", "--output"])
+            .arg(dir.path())
+            .output()
+            .expect("run crushml CLI with zero threads");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("at least 1"));
+        assert!(output.stdout.is_empty());
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn test_cli_gguf_rejects_threads() {
+    let dir = TempDir::new("crushml_gguf_threads_invalid");
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args([
+            "run",
+            "--demo",
+            "--format",
+            "gguf",
+            "--threads",
+            "1",
+            "--output",
+        ])
+        .arg(dir.path())
+        .output()
+        .expect("run GGUF export with unsupported thread flag");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("--threads is only supported for the safetensors sweep"));
+    assert!(output.stdout.is_empty());
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
 fn test_cli_info_text() {
     let dir = TempDir::new("crushml_cli_info");
     let output = Command::new(env!("CARGO_BIN_EXE_crushml"))

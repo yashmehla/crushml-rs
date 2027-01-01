@@ -64,6 +64,9 @@ enum Commands {
         /// Run a built-in zero-setup quantization benchmark.
         #[arg(long)]
         demo: bool,
+        /// Set Rayon worker threads for the SafeTensors sweep (at least 1).
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -149,6 +152,7 @@ fn main() {
             format,
             max_drop,
             demo,
+            threads,
             json,
             ui,
             port,
@@ -159,6 +163,10 @@ fn main() {
             }
             if let Err(e) = validate_max_drop(max_drop) {
                 eprintln!("Error: {e}");
+                process::exit(2);
+            }
+            if threads == Some(0) {
+                eprintln!("Error: --threads must be at least 1");
                 process::exit(2);
             }
             let cfg = CrushConfig {
@@ -176,6 +184,11 @@ fn main() {
 
                 if max_drop != 0.015 {
                     eprintln!("Error: --max-drop is only supported for the safetensors sweep");
+                    process::exit(2);
+                }
+
+                if threads.is_some() {
+                    eprintln!("Error: --threads is only supported for the safetensors sweep");
                     process::exit(2);
                 }
 
@@ -202,7 +215,15 @@ fn main() {
                 return;
             }
 
-            let res = match run_crush(&cfg) {
+            let result = match threads {
+                Some(count) => rayon::ThreadPoolBuilder::new()
+                    .num_threads(count)
+                    .build()
+                    .map_err(|e| format!("Cannot create Rayon thread pool: {e}"))
+                    .and_then(|pool| pool.install(|| run_crush(&cfg))),
+                None => run_crush(&cfg),
+            };
+            let res = match result {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -218,6 +239,9 @@ fn main() {
                     res.tensor_count,
                     format_params(res.total_params)
                 );
+                if let Some(count) = res.rayon_threads {
+                    println!("Rayon threads: {count}");
+                }
                 println!(
                     "{:<14} {:<10} {:>11} {:>8} {:>10} {:>8} {:>9}",
                     "Variant", "DType", "Size", "Saved", "CosineSim", "Flips", "p50(ms)"

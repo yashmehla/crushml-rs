@@ -125,6 +125,7 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 | run | `-o`, `--output <DIR>` | Write artifacts and reports here (default `.crushml`). |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
 | run | `--demo` | Benchmark the built-in model. |
+| run | `-j`, `--threads <N>` | Use a dedicated Rayon pool with N workers (N ≥ 1) for the SafeTensors sweep. |
 | info, run | `--json` | Print machine-readable JSON to standard output. |
 | run | `--ui` | Launch the studio after compression. |
 | run, ui | `--port <PORT>` | Set the studio port (default `8586`). On `run`, use with `--ui`. |
@@ -134,6 +135,15 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 `rayon_threads` (an integer). The Rayon count reflects the worker pool used by
 crushml, including a configured `RAYON_NUM_THREADS` value. The existing
 `crushml --version` flag still prints only the crate version.
+
+Use `crushml run --demo --threads 1` and `crushml run --demo -j 4`
+to compare worker counts for the SafeTensors sweep. Without this flag, Rayon uses its normal configuration
+(including `RAYON_NUM_THREADS`). The flag does not modify the global Rayon pool.
+The actual number of workers is printed in the text summary and recorded as
+`rayon_threads` in both `results.json` and `--json` output. Older reports
+without this field still load; their thread count is unknown.
+The flag is not supported with
+`--format gguf`, which exports sequentially.
 
 ## Sharded checkpoints
 
