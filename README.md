@@ -109,6 +109,29 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 
 ---
 
+## Quantization fidelity metrics
+
+The `run` output in `results.json`, `--json`, and `report.md` includes SQNR
+(signal-to-quantization-noise ratio in dB) and RMSE (root mean squared error)
+for each variant, alongside cosine similarity. Both aggregate over all decoded
+floating-point weights, not averages of per-tensor metrics; non-floating-point
+tensors copied verbatim do not affect them.
+
+- `sqnr_db` = 10 × log₁₀(sum of squared original values / sum of squared errors).
+  Higher is better, and negative values are possible. Exact nonzero
+  reconstruction has +∞ SQNR; a zero reference with nonzero error has −∞;
+  when both energies are zero the ratio is undefined. All these cases appear
+  as `null` in JSON and `N/A` in Markdown.
+- `rmse` = square root of (sum of squared errors / number of floating-point
+  values). Lower is better; exact finite reconstruction has RMSE zero.
+- Empty, mismatched or non-finite comparisons yield unavailable metrics
+  (`null`/`N/A`), rather than misleading zeros. Older JSON reports lacking
+  these fields remain readable.
+
+The recommended variant still uses the existing cosine-drop budget.
+
+---
+
 ## CLI reference
 
 | Command | Purpose |

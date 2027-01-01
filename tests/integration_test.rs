@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crushml::engine::{run_crush, run_crush_mmap, CrushConfig, CrushResult};
 use crushml::quantize::{
     active_simd_backend, cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed,
-    dequantize_int8, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
+    dequantize_int8, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse,
+    sqnr_db,
 };
 use crushml::safetensors::{
     read_safetensors, read_safetensors_with_metadata, write_safetensors, CheckpointReader, DType,
@@ -53,6 +54,97 @@ fn test_fp16_int8_int4_roundtrips() {
     let q4 = quantize_int4_packed(&weights, 32);
     let r4 = dequantize_int4_packed(&q4, 32);
     assert!(cosine_similarity(&weights, &r4) > 0.985);
+}
+
+#[test]
+fn test_sqnr_and_rmse_known_reconstruction_errors() {
+    let a = [3.0, 4.0];
+    let b = [2.0, 2.0];
+    assert!((sqnr_db(&a, &b).unwrap() - 10.0 * 5.0_f64.log10()).abs() < 1e-12);
+    assert!((rmse(&a, &b).unwrap() - 2.5_f64.sqrt()).abs() < 1e-12);
+
+    // Cosine stays perfect when values are uniformly scaled, but the new metrics
+    // expose that error, including when noise energy exceeds signal energy.
+    let a = [1.0, 2.0];
+    let b = [3.0, 6.0];
+    assert!((cosine_similarity(&a, &b) - 1.0).abs() < 1e-12);
+    assert!((sqnr_db(&a, &b).unwrap() - 10.0 * 0.25_f64.log10()).abs() < 1e-12);
+    assert!((rmse(&a, &b).unwrap() - 10.0_f64.sqrt()).abs() < 1e-12);
+}
+
+#[test]
+fn test_sqnr_and_rmse_edge_cases() {
+    assert_eq!(sqnr_db(&[1.0], &[1.0]), None);
+    assert_eq!(rmse(&[1.0], &[1.0]), Some(0.0));
+    assert_eq!(sqnr_db(&[0.0], &[0.0]), None);
+    assert_eq!(rmse(&[0.0], &[0.0]), Some(0.0));
+    assert_eq!(sqnr_db(&[0.0], &[2.0]), None);
+    assert_eq!(rmse(&[0.0], &[2.0]), Some(2.0));
+
+    assert_eq!(sqnr_db(&[], &[]), None);
+    assert_eq!(rmse(&[], &[]), None);
+    assert_eq!(sqnr_db(&[1.0, 2.0], &[1.0]), None);
+    assert_eq!(rmse(&[1.0, 2.0], &[1.0]), None);
+    for (x, y) in [
+        (f32::NAN, 1.0),
+        (1.0, f32::NAN),
+        (f32::INFINITY, f32::INFINITY),
+        (1.0, f32::NEG_INFINITY),
+    ] {
+        assert_eq!(sqnr_db(&[x], &[y]), None);
+        assert_eq!(rmse(&[x], &[y]), None);
+    }
+
+    // Accumulating in f64 avoids overflow at f32::MAX and underflow for subnormals.
+    let max = f32::MAX;
+    assert_eq!(rmse(&[max], &[-max]), Some(2.0 * max as f64));
+    assert!((sqnr_db(&[max], &[-max]).unwrap() - 10.0 * 0.25_f64.log10()).abs() < 1e-12);
+    let tiny = f32::from_bits(1);
+    assert_eq!(sqnr_db(&[tiny], &[0.0]), Some(0.0));
+    assert_eq!(rmse(&[tiny], &[0.0]), Some(tiny as f64));
+}
+
+#[test]
+fn test_run_aggregates_fidelity_over_float_elements_not_tensors() {
+    let dir = TempDir::new("crushml_fidelity");
+    let model = dir.path().join("model.safetensors");
+    // Exactly halfway between FP16 values: rounds to 1.0 and 2.0, respectively.
+    let a = 1.0_f32 + 1.0 / 2048.0;
+    let b = 2.0_f32 + 1.0 / 1024.0;
+    write_safetensors(
+        &model,
+        &[
+            TensorData::from_f32("a", vec![1], &[a]),
+            TensorData::from_f32("b", vec![3], &[b, -1.0, 0.0]),
+            TensorData {
+                name: "flags".into(),
+                dtype: DType::BOOL,
+                shape: vec![4],
+                raw: vec![1, 0, 0, 1],
+            },
+        ],
+        None,
+    )
+    .unwrap();
+
+    let result = run_crush(&CrushConfig {
+        model_path: Some(model),
+        output_dir: dir.path().join("out"),
+        ..Default::default()
+    })
+    .unwrap();
+    let fp16 = result
+        .variants
+        .iter()
+        .find(|v| v.variant == "fp16")
+        .unwrap();
+    let signal = (a as f64).powi(2) + (b as f64).powi(2) + 1.0;
+    let noise = (a as f64 - 1.0).powi(2) + (b as f64 - 2.0).powi(2);
+    assert!((fp16.sqnr_db.unwrap() - 10.0 * (signal / noise).log10()).abs() < 1e-12);
+    assert!((fp16.rmse.unwrap() - (noise / 4.0).sqrt()).abs() < 1e-12);
+    let baseline = &result.variants[0];
+    assert_eq!(baseline.sqnr_db, None);
+    assert_eq!(baseline.rmse, Some(0.0));
 }
 
 #[test]
@@ -174,6 +266,38 @@ fn test_cli_demo_json_stdout() {
             .expect("parse results.json");
     let stdout_result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(stdout_result, saved_result);
+    let variants = saved_result["variants"].as_array().unwrap();
+    assert!(variants[0].get("sqnr_db").unwrap().is_null());
+    assert_eq!(variants[0]["rmse"], 0.0);
+    for variant in &variants[1..] {
+        assert!(variant["sqnr_db"].as_f64().unwrap().is_finite());
+        assert!(variant["rmse"].as_f64().unwrap() > 0.0);
+    }
+
+    let report = fs::read_to_string(&result.report_path).expect("read report.md");
+    assert!(report.contains("| Cosine Sim | SQNR (dB) | RMSE | Max Diff |"));
+    for (variant, row) in result
+        .variants
+        .iter()
+        .zip(report.lines().filter(|line| line.starts_with("| `")))
+    {
+        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+        assert_eq!(cells[0], format!("`{}`", variant.variant));
+        assert_eq!(
+            cells[5],
+            variant
+                .sqnr_db
+                .map_or_else(|| "N/A".into(), |v| format!("{v:.2}"))
+        );
+        assert_eq!(cells[6], format!("{:.6e}", variant.rmse.unwrap()));
+    }
+    assert_eq!(
+        report
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .count(),
+        5
+    );
 }
 
 #[test]
@@ -239,8 +363,17 @@ fn test_run_result_preserves_legacy_reports_and_scoped_pool() {
 
     let mut old_report = serde_json::to_value(result).unwrap();
     old_report.as_object_mut().unwrap().remove("rayon_threads");
+    for variant in old_report["variants"].as_array_mut().unwrap() {
+        let variant = variant.as_object_mut().unwrap();
+        variant.remove("sqnr_db");
+        variant.remove("rmse");
+    }
     let parsed: CrushResult = serde_json::from_value(old_report).unwrap();
     assert_eq!(parsed.rayon_threads, None);
+    assert!(parsed
+        .variants
+        .iter()
+        .all(|v| v.sqnr_db.is_none() && v.rmse.is_none()));
 }
 
 #[test]
@@ -719,6 +852,18 @@ fn test_results_json_schema_roundtrip_and_nan_inf_safety() {
         assert!(parsed.compression_ratio.is_finite());
 
         for v in &parsed.variants {
+            if name == "non_finite" {
+                assert_eq!(v.sqnr_db, None);
+                assert_eq!(v.rmse, None);
+            } else {
+                let rmse = v.rmse.unwrap();
+                assert!(rmse.is_finite() && rmse >= 0.0);
+                assert!(v.sqnr_db.map_or(true, f64::is_finite));
+                if name == "all_zero" || v.variant == "fp32_baseline" {
+                    assert_eq!(v.sqnr_db, None);
+                    assert_eq!(rmse, 0.0);
+                }
+            }
             assert!(
                 v.size_kb.is_finite(),
                 "{name} {} size_kb non-finite",
@@ -1217,6 +1362,8 @@ fn test_sharded_checkpoint_matches_single_file_sweep() {
         for (a, b) in sharded.variants.iter().zip(&single.variants) {
             assert_eq!(a.variant, b.variant);
             assert_eq!(a.cosine_sim, b.cosine_sim, "{}", a.variant);
+            assert_eq!(a.sqnr_db, b.sqnr_db, "{}", a.variant);
+            assert_eq!(a.rmse, b.rmse, "{}", a.variant);
             assert_eq!(a.max_abs_diff, b.max_abs_diff, "{}", a.variant);
             assert_eq!(a.accuracy, b.accuracy, "{}", a.variant);
             if a.variant != "fp32_baseline" {
@@ -1780,6 +1927,8 @@ fn test_run_crush_mmap_matches_streaming_outputs_and_metrics() {
         assert_eq!(va.accuracy, vb.accuracy);
         assert_eq!(va.accuracy_delta, vb.accuracy_delta);
         assert_eq!(va.cosine_sim, vb.cosine_sim);
+        assert_eq!(va.sqnr_db, vb.sqnr_db);
+        assert_eq!(va.rmse, vb.rmse);
         assert_eq!(va.max_abs_diff, vb.max_abs_diff);
         assert_eq!(va.flipped_samples, vb.flipped_samples);
     }
@@ -1903,6 +2052,8 @@ fn test_cli_mmap_matches_default_and_rejects_demo() {
         assert_eq!(va.variant, vb.variant);
         assert_eq!(va.size_kb, vb.size_kb);
         assert_eq!(va.cosine_sim, vb.cosine_sim);
+        assert_eq!(va.sqnr_db, vb.sqnr_db);
+        assert_eq!(va.rmse, vb.rmse);
         assert_eq!(va.max_abs_diff, vb.max_abs_diff);
         assert_eq!(va.flipped_samples, vb.flipped_samples);
     }
@@ -2045,6 +2196,8 @@ fn test_sharded_checkpoint_mmap_matches_streaming() {
         assert_eq!(va.variant, vb.variant);
         assert_eq!(va.size_kb, vb.size_kb);
         assert_eq!(va.cosine_sim, vb.cosine_sim);
+        assert_eq!(va.sqnr_db, vb.sqnr_db);
+        assert_eq!(va.rmse, vb.rmse);
         assert_eq!(va.max_abs_diff, vb.max_abs_diff);
         if va.variant != "fp32_baseline" {
             assert_eq!(

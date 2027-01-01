@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::codegen::{generate_rust_snippet, generate_ts_web_snippet};
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
-    quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
+    quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse_from_energy,
+    sqnr_from_energies,
 };
 use crate::safetensors::{
     decode_f32, CheckpointReader, DType, SafetensorsWriter, TensorData, TensorInfo,
@@ -50,6 +51,12 @@ pub struct VariantReport {
     pub accuracy: Option<f64>,
     pub accuracy_delta: Option<f64>,
     pub cosine_sim: f64,
+    /// Non-finite or undefined SQNR is absent; older reports may omit the metric.
+    #[serde(default)]
+    pub sqnr_db: Option<f64>,
+    /// RMSE is absent if no finite comparison is available.
+    #[serde(default)]
+    pub rmse: Option<f64>,
     pub max_abs_diff: f64,
     pub flipped_samples: usize,
     pub p50_ms: f64,
@@ -211,6 +218,8 @@ struct Drift {
     dot: f64,
     norm_base: f64,
     norm_recon: f64,
+    error_energy: f64,
+    sample_count: usize,
     max_abs_diff: f64,
 }
 
@@ -218,12 +227,18 @@ impl Drift {
     // Same additions in the same order as `cosine_similarity` over the
     // concatenated tensors, so the result is bit for bit the same.
     fn add(&mut self, base: &[f32], recon: &[f32]) {
+        if base.len() != recon.len() {
+            self.error_energy = f64::NAN;
+        }
+        self.sample_count += base.len();
         for (&x, &y) in base.iter().zip(recon.iter()) {
             let xf = x as f64;
             let yf = y as f64;
             self.dot += xf * yf;
             self.norm_base += xf * xf;
             self.norm_recon += yf * yf;
+            let error = xf - yf;
+            self.error_energy += error * error;
         }
         self.max_abs_diff = self.max_abs_diff.max(max_abs_diff(base, recon));
     }
@@ -829,6 +844,8 @@ fn run_crush_with_source(
             accuracy: acc,
             accuracy_delta: acc_delta,
             cosine_sim: cos,
+            sqnr_db: sqnr_from_energies(drift[variant].norm_base, drift[variant].error_energy),
+            rmse: rmse_from_energy(drift[variant].error_energy, drift[variant].sample_count),
             max_abs_diff: mad,
             flipped_samples: flips_cnt,
             p50_ms: p50,
@@ -916,22 +933,30 @@ fn run_crush_with_source(
             result.compression_ratio
         ),
         String::new(),
-        "| Variant | DType | Size | Saved | Cosine Sim | Max Diff | Flips | p50 (ms) |".to_string(),
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |".to_string(),
+        "| Variant | DType | Size | Saved | Cosine Sim | SQNR (dB) | RMSE | Max Diff | Flips | p50 (ms) |".to_string(),
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |".to_string(),
     ];
     for v in &result.variants {
+        let sqnr = v
+            .sqnr_db
+            .map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
+        let rmse = v.rmse.map_or_else(|| "N/A".into(), |v| format!("{v:.6e}"));
         md.push(format!(
-            "| `{}` | `{}` | {} | {:.1}% | {:.6} | {:.5} | {} | {:.4} |",
+            "| `{}` | `{}` | {} | {:.1}% | {:.6} | {} | {} | {:.5} | {} | {:.4} |",
             v.variant,
             v.dtype,
             format_bytes_kb(v.size_kb),
             v.size_reduction_pct,
             v.cosine_sim,
+            sqnr,
+            rmse,
             v.max_abs_diff,
             v.flipped_samples,
             v.p50_ms
         ));
     }
+    md.push(String::new());
+    md.push("SQNR is N/A when the signal or error energy is zero, or when the comparison is unavailable. RMSE is zero for exact finite reconstruction.".to_string());
     write_new_file(&report_path, md.join("\n"))?;
 
     Ok(result)

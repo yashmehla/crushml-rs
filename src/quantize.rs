@@ -571,6 +571,62 @@ pub(crate) fn cosine_terms(a: &[f32], b: &[f32]) -> (f64, f64) {
     (dot, na.sqrt() * nb.sqrt())
 }
 
+/// Signal-to-quantization-noise ratio in dB: ten times the base-10 logarithm
+/// of the reference signal energy divided by the squared reconstruction error.
+///
+/// Returns `None` for empty or unequal-length slices, non-finite values,
+/// zero reference energy (-infinity or undefined), or zero error (+infinity).
+pub fn sqnr_db(a: &[f32], b: &[f32]) -> Option<f64> {
+    let (signal_energy, error_energy) = error_energies(a, b)?;
+    sqnr_from_energies(signal_energy, error_energy)
+}
+
+/// Root mean squared reconstruction error over equal-length slices.
+///
+/// Returns `None` for empty or unequal-length slices or non-finite values.
+/// Equal finite slices have zero error, including when both are all zero.
+pub fn rmse(a: &[f32], b: &[f32]) -> Option<f64> {
+    let (_, error_energy) = error_energies(a, b)?;
+    rmse_from_energy(error_energy, a.len())
+}
+
+fn error_energies(a: &[f32], b: &[f32]) -> Option<(f64, f64)> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut signal_energy = 0.0;
+    let mut error_energy = 0.0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let x = x as f64;
+        let error = x - y as f64;
+        signal_energy += x * x;
+        error_energy += error * error;
+    }
+    Some((signal_energy, error_energy))
+}
+
+// Shared by the slice functions and the streaming sweep, which already has
+// accumulated energies and the total number of floating-point values.
+pub(crate) fn sqnr_from_energies(signal_energy: f64, error_energy: f64) -> Option<f64> {
+    if signal_energy.is_finite()
+        && signal_energy > 0.0
+        && error_energy.is_finite()
+        && error_energy > 0.0
+    {
+        Some(10.0 * (signal_energy / error_energy).log10())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn rmse_from_energy(error_energy: f64, count: usize) -> Option<f64> {
+    if count != 0 && error_energy.is_finite() && error_energy >= 0.0 {
+        Some((error_energy / count as f64).sqrt())
+    } else {
+        None
+    }
+}
+
 /// Compute maximum absolute difference between two equal-length slices.
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
     a.iter().zip(b.iter()).fold(0.0_f64, |acc, (&x, &y)| {
