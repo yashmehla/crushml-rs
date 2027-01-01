@@ -267,6 +267,18 @@ pub fn dequantize_int8(q: &Int8Tensor, shape: &[usize]) -> Vec<f32> {
 
 /// Quantize `weights` into signed 4-bit nibbles (`-7..=7`) packed 2 values per byte.
 pub fn quantize_int4_packed(weights: &[f32], block_size: usize) -> Int4PackedTensor {
+    quantize_int4_packed_with_clip_search(weights, block_size, false)
+}
+
+/// Quantize `weights` into signed 4-bit nibbles (`-7..=7`) with optional
+/// per-block MSE-optimal clipping ratio search over `[0.85, 0.90, 0.95, 1.0]`.
+pub fn quantize_int4_packed_with_clip_search(
+    weights: &[f32],
+    block_size: usize,
+    clip_search: bool,
+) -> Int4PackedTensor {
+    const CLIP_RATIOS: [f32; 4] = [0.85, 0.90, 0.95, 1.0];
+
     let bs = block_size.max(8);
     let mut scales = Vec::new();
     let mut q_vals = Vec::with_capacity(weights.len());
@@ -276,8 +288,33 @@ pub fn quantize_int4_packed(weights: &[f32], block_size: usize) -> Int4PackedTen
             .iter()
             .map(|&x| sanitize_f32(x).abs())
             .fold(0.0_f32, f32::max);
+
         let scale = if max_abs > 1e-8 && max_abs.is_finite() {
-            max_abs / 7.0
+            if clip_search {
+                let mut best_scale = max_abs / 7.0;
+                let mut best_mse = f64::INFINITY;
+                for ratio in CLIP_RATIOS {
+                    let cand_scale = (max_abs * ratio) / 7.0;
+                    if cand_scale <= 0.0 || !cand_scale.is_finite() {
+                        continue;
+                    }
+                    let mut sq_err = 0.0_f64;
+                    for &x in chunk {
+                        let clean = sanitize_f32(x);
+                        let q = (clean / cand_scale).round().clamp(-7.0, 7.0);
+                        let recon = q * cand_scale;
+                        let diff = (clean - recon) as f64;
+                        sq_err += diff * diff;
+                    }
+                    if sq_err < best_mse {
+                        best_mse = sq_err;
+                        best_scale = cand_scale;
+                    }
+                }
+                best_scale
+            } else {
+                max_abs / 7.0
+            }
         } else {
             1.0
         };

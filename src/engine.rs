@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::codegen::{generate_rust_snippet, generate_ts_web_snippet};
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
-    quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse_from_energy,
-    sqnr_from_energies,
+    quantize_fp16_bytes, quantize_int4_packed_with_clip_search, quantize_int8_symmetric,
+    rmse_from_energy, sqnr_from_energies,
 };
 use crate::safetensors::{
     decode_f32, CheckpointReader, DType, SafetensorsWriter, TensorData, TensorInfo,
@@ -25,6 +25,7 @@ pub struct CrushConfig {
     pub model_path: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub max_cosine_drop: f64,
+    pub int4_clip_search: bool,
     pub demo: bool,
     pub seed: u64,
 }
@@ -35,6 +36,7 @@ impl Default for CrushConfig {
             model_path: None,
             output_dir: PathBuf::from(".crushml"),
             max_cosine_drop: 0.015,
+            int4_clip_search: false,
             demo: false,
             seed: 42,
         }
@@ -694,7 +696,11 @@ fn run_crush_with_source(
         }
 
         // Packed INT4 (2 weights per byte)
-        let q4 = quantize_int4_packed(&values, INT4_BLOCK_SIZE);
+        let q4 = quantize_int4_packed_with_clip_search(
+            &values,
+            INT4_BLOCK_SIZE,
+            config.int4_clip_search,
+        );
         if let Some(writer) = writers[INT4].as_mut() {
             writer.push(&q4.packed)?;
             writer.push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;

@@ -2366,3 +2366,28 @@ fn test_cli_bench_json_and_validation() {
     assert_eq!(bad_iters.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_iters.stderr).contains("--iters"));
 }
+
+#[test]
+fn test_int4_clip_search_reduces_mse_on_outliers() {
+    let mut weights: Vec<f32> = (0..64).map(|i| (((i % 16) as f32) - 8.0) * 0.1).collect();
+    // Inject single outliers per 32-element block so abs-max scaling is degraded.
+    weights[0] = 3.2;
+    weights[32] = -3.1;
+
+    let base_q = quantize_int4_packed(&weights, 32);
+    let base_r = dequantize_int4_packed(&base_q, 32);
+    let clip_q = crushml::quantize::quantize_int4_packed_with_clip_search(&weights, 32, true);
+    let clip_r = dequantize_int4_packed(&clip_q, 32);
+
+    let base_rmse = rmse(&weights, &base_r).unwrap();
+    let clip_rmse = rmse(&weights, &clip_r).unwrap();
+    let clip_cos = cosine_similarity(&weights, &clip_r);
+    assert!(
+        clip_rmse <= base_rmse,
+        "clip search RMSE ({clip_rmse}) must be <= abs-max RMSE ({base_rmse})"
+    );
+    assert!(
+        clip_cos > 0.95,
+        "clip search cosine similarity ({clip_cos}) must stay high"
+    );
+}

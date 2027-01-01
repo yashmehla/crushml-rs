@@ -73,6 +73,9 @@ enum Commands {
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
         #[arg(long, default_value_t = 0.015)]
         max_drop: f64,
+        /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
+        #[arg(long)]
+        int4_clip_search: bool,
         /// Run a built-in zero-setup quantization benchmark.
         #[arg(long)]
         demo: bool,
@@ -276,6 +279,7 @@ fn main() {
             output,
             format,
             max_drop,
+            int4_clip_search,
             demo,
             threads,
             mmap,
@@ -303,6 +307,7 @@ fn main() {
                 model_path,
                 output_dir: output,
                 max_cosine_drop: max_drop,
+                int4_clip_search,
                 demo,
                 seed: 42,
             };
