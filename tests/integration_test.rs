@@ -174,6 +174,76 @@ fn test_cli_demo_json_stdout() {
 }
 
 #[test]
+fn test_cli_info_text() {
+    let dir = TempDir::new("crushml_cli_info");
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("info")
+        .env("RAYON_NUM_THREADS", "2")
+        .current_dir(dir.path())
+        .output()
+        .expect("run crushml info");
+
+    assert!(
+        output.status.success(),
+        "CLI stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            format!("crushml {}", env!("CARGO_PKG_VERSION")),
+            format!("OS: {}", std::env::consts::OS),
+            format!("Architecture: {}", std::env::consts::ARCH),
+            "Rayon threads: 2".to_owned(),
+        ]
+    );
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn test_cli_info_json() {
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["info", "--json"])
+        .env("RAYON_NUM_THREADS", "3")
+        .output()
+        .expect("run crushml info as JSON");
+
+    assert!(
+        output.status.success(),
+        "CLI stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let info: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must contain only JSON");
+    assert_eq!(
+        info,
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "rayon_threads": 3,
+        })
+    );
+}
+
+#[test]
+fn test_cli_version_still_prints_only_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("--version")
+        .output()
+        .expect("run crushml --version");
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim_end(),
+        concat!("crushml ", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn test_cli_missing_input_exits_nonzero() {
     let dir = TempDir::new("crushml_cli_missing_input");
     let output = Command::new(env!("CARGO_BIN_EXE_crushml"))

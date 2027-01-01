@@ -21,6 +21,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Print version, build platform, and Rayon thread count.
+    Info {
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Quantize a .safetensors model (or --demo) across FP32, FP16, INT8, and INT4.
     Run {
         /// Path to a .safetensors file (omit when passing --demo).
@@ -70,6 +76,27 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Info { json } => {
+            let version = env!("CARGO_PKG_VERSION");
+            let os = std::env::consts::OS;
+            let arch = std::env::consts::ARCH;
+            let rayon_threads = rayon::current_num_threads();
+
+            if json {
+                let info = serde_json::json!({
+                    "version": version,
+                    "os": os,
+                    "arch": arch,
+                    "rayon_threads": rayon_threads,
+                });
+                println!("{}", serde_json::to_string_pretty(&info).unwrap());
+            } else {
+                println!("crushml {version}");
+                println!("OS: {os}");
+                println!("Architecture: {arch}");
+                println!("Rayon threads: {rayon_threads}");
+            }
+        }
         Commands::Run {
             model_path,
             output,
