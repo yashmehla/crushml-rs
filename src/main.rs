@@ -9,10 +9,10 @@ use crushml::codegen::{
     generate_python_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
 };
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
-use crushml::diff::{diff_checkpoints, TensorDiff};
+use crushml::diff::{diff_checkpoints_filtered, TensorDiff};
 use crushml::engine::{
-    format_bytes_kb, format_params, parse_gguf_types, quantize_checkpoint, run_crush,
-    run_crush_mmap, run_gguf_export, run_gguf_export_with_types, validate_int4_block_size,
+    format_bytes_kb, format_params, parse_gguf_types, quantize_checkpoint, run_crush_filtered,
+    run_crush_mmap_filtered, run_gguf_export, run_gguf_export_with_types, validate_int4_block_size,
     CrushConfig, INT4_BLOCK_SIZE,
 };
 use crushml::quantize::{
@@ -103,6 +103,12 @@ enum Commands {
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
         #[arg(long, default_value_t = 0.015)]
         max_drop: f64,
+        /// Only include tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "include", value_name = "PATTERN")]
+        include: Vec<String>,
+        /// Exclude tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "exclude", value_name = "PATTERN")]
+        exclude: Vec<String>,
         /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
         #[arg(long)]
         int4_clip_search: bool,
@@ -192,6 +198,12 @@ enum Commands {
         /// Also fail for missing or shape-mismatched tensors.
         #[arg(long)]
         strict: bool,
+        /// Only include tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "include", value_name = "PATTERN")]
+        include: Vec<String>,
+        /// Exclude tensors matching this wildcard pattern (repeatable).
+        #[arg(long = "exclude", value_name = "PATTERN")]
+        exclude: Vec<String>,
     },
     /// Benchmark FP16, INT8, and INT4 encode/decode throughput (MB/s and median latency).
     Bench {
@@ -700,6 +712,8 @@ fn main() {
             format,
             gguf_types,
             max_drop,
+            include,
+            exclude,
             int4_clip_search,
             block_size,
             demo,
@@ -765,6 +779,13 @@ fn main() {
                     process::exit(2);
                 }
 
+                if !include.is_empty() || !exclude.is_empty() {
+                    eprintln!(
+                        "Error: --include/--exclude are only supported for the safetensors sweep"
+                    );
+                    process::exit(2);
+                }
+
                 if block_size != INT4_BLOCK_SIZE {
                     eprintln!("Error: --block-size is only supported for the safetensors sweep");
                     process::exit(2);
@@ -820,9 +841,9 @@ fn main() {
                     // referenced by a sharded index) will not be modified or truncated
                     // externally while `crushml` runs; use the default streaming reader
                     // otherwise.
-                    unsafe { run_crush_mmap(&cfg) }
+                    unsafe { run_crush_mmap_filtered(&cfg, &include, &exclude) }
                 } else {
-                    run_crush(&cfg)
+                    run_crush_filtered(&cfg, &include, &exclude)
                 }
             };
             let result = match threads {
@@ -967,11 +988,14 @@ fn main() {
             min_cosine,
             max_abs,
             strict,
+            include,
+            exclude,
         } => {
-            let rows = diff_checkpoints(&baseline, &candidate).unwrap_or_else(|e| {
-                eprintln!("Error: {e}");
-                process::exit(1);
-            });
+            let rows = diff_checkpoints_filtered(&baseline, &candidate, &include, &exclude)
+                .unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
             // Filter only the display, since hidden rows can still fail a metric check.
             let visible = rows.iter().filter(|row| {
                 !(only_changed

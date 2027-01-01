@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::engine::{run_crush, run_crush_mmap, CrushConfig, CrushResult};
@@ -16,13 +17,19 @@ use crushml::safetensors::{
 
 struct TempDir(PathBuf);
 
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        // Parallel tests can start within the same timer tick, so the
+        // timestamp alone is not a unique directory name.
+        let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{counter}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -613,18 +620,7 @@ fn test_cli_missing_input_exits_nonzero() {
 }
 
 fn run_diff_args(baseline: &[TensorData], candidate: &[TensorData], args: &[&str]) -> Output {
-    let dir = TempDir::new("crushml_diff");
-    let a = dir.path().join("baseline.safetensors");
-    let b = dir.path().join("candidate.safetensors");
-    write_safetensors(&a, baseline, None).unwrap();
-    write_safetensors(&b, candidate, None).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_crushml"))
-        .arg("diff")
-        .arg(a)
-        .arg(b)
-        .args(args)
-        .output()
-        .unwrap()
+    run_diff_args_raw(baseline, candidate, args)
 }
 
 fn run_diff(baseline: &[TensorData], candidate: &[TensorData], json: bool) -> Output {
@@ -636,6 +632,17 @@ fn run_diff(baseline: &[TensorData], candidate: &[TensorData], json: bool) -> Ou
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+fn run_diff_args_raw(baseline: &[TensorData], candidate: &[TensorData], extra: &[&str]) -> Output {
+    let dir = TempDir::new("crushml_diff");
+    let a = dir.path().join("baseline.safetensors");
+    let b = dir.path().join("candidate.safetensors");
+    write_safetensors(&a, baseline, None).unwrap();
+    write_safetensors(&b, candidate, None).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crushml"));
+    cmd.arg("diff").arg(a).arg(b).args(extra);
+    cmd.output().unwrap()
 }
 
 #[test]
@@ -940,6 +947,105 @@ fn test_diff_reports_name_union_dtype_and_metrics() {
     assert_eq!(weight["size_delta_bytes"], -4);
     assert!((weight["cosine_similarity"].as_f64().unwrap() - 0.6).abs() < 1e-12);
     assert_eq!(weight["max_abs_diff"], 4.0);
+}
+
+#[test]
+fn test_diff_include_exclude_filters() {
+    let baseline = [
+        TensorData::from_f32("encoder.weight", vec![1], &[1.0]),
+        TensorData::from_f32("decoder.weight", vec![1], &[2.0]),
+        TensorData::from_f32("lm_head.weight", vec![1], &[3.0]),
+    ];
+    let candidate = [
+        TensorData::from_f32("encoder.weight", vec![1], &[1.5]),
+        TensorData::from_f32("decoder.weight", vec![1], &[2.5]),
+        TensorData::from_f32("lm_head.weight", vec![1], &[3.5]),
+    ];
+
+    let included = run_diff_args(&baseline, &candidate, &["--json", "--include", "encoder.*"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&included.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "encoder.weight");
+
+    let excluded = run_diff_args(&baseline, &candidate, &["--json", "--exclude", "decoder.*"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&excluded.stdout).unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["encoder.weight", "lm_head.weight"]);
+}
+
+#[test]
+fn test_run_include_filter_keeps_only_matching_tensors() {
+    let dir = TempDir::new("crushml_run_filter");
+    let model = dir.path().join("model.safetensors");
+    let tensors = [
+        TensorData::from_f32("encoder.weight", vec![2], &[1.0, 2.0]),
+        TensorData::from_f32("decoder.weight", vec![2], &[3.0, 4.0]),
+    ];
+    write_safetensors(&model, &tensors, None).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("run")
+        .arg(&model)
+        .arg("--output")
+        .arg(dir.path().join("out"))
+        .arg("--include")
+        .arg("encoder.*")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["tensor_count"], 1);
+
+    let no_match = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("run")
+        .arg(&model)
+        .arg("--output")
+        .arg(dir.path().join("out2"))
+        .arg("--include")
+        .arg("nomatch*")
+        .output()
+        .unwrap();
+    assert!(!no_match.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_match.stderr).contains("No tensors matched"),
+        "{}",
+        String::from_utf8_lossy(&no_match.stderr)
+    );
+}
+
+#[test]
+fn test_run_mmap_include_filter_keeps_only_matching_tensors() {
+    let dir = TempDir::new("crushml_run_mmap_filter");
+    let model = dir.path().join("model.safetensors");
+    let tensors = [
+        TensorData::from_f32("encoder.weight", vec![2], &[1.0, 2.0]),
+        TensorData::from_f32("decoder.weight", vec![2], &[3.0, 4.0]),
+    ];
+    write_safetensors(&model, &tensors, None).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("run")
+        .arg(&model)
+        .arg("--output")
+        .arg(dir.path().join("out"))
+        .arg("--mmap")
+        .arg("--include")
+        .arg("encoder.*")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["tensor_count"], 1);
 }
 
 #[test]
