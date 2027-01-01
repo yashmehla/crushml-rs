@@ -322,7 +322,7 @@ fn test_diff_compares_decodable_integer_values() {
 
 #[test]
 fn test_quantize_degenerate_shapes_fp16_int8_int4() {
-    let cases: [(&str, Vec<usize>, Vec<f32>); 5] = [
+    let cases: [(&str, Vec<usize>, Vec<f32>); 6] = [
         ("all_zero", vec![4, 4], vec![0.0; 16]),
         ("single_element", vec![1], vec![0.42]),
         ("single_zero", vec![1], vec![0.0]),
@@ -335,6 +335,11 @@ fn test_quantize_degenerate_shapes_fp16_int8_int4() {
             "large_magnitude",
             vec![2, 3],
             vec![1e10, -1e10, 1e30, -1e30, f32::MAX, -f32::MAX],
+        ),
+        (
+            "non_finite",
+            vec![2, 2],
+            vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
         ),
     ];
 
@@ -374,7 +379,7 @@ fn test_quantize_degenerate_shapes_fp16_int8_int4() {
 fn test_results_json_schema_roundtrip_and_nan_inf_safety() {
     let dir = TempDir::new("crushml_degenerate_roundtrip");
 
-    let scenarios: [(&str, Vec<TensorData>); 4] = [
+    let scenarios: [(&str, Vec<TensorData>); 5] = [
         (
             "all_zero",
             vec![
@@ -406,6 +411,17 @@ fn test_results_json_schema_roundtrip_and_nan_inf_safety() {
                     &[1e10, -1e10, 1e30, -1e30, f32::MAX, -f32::MAX],
                 ),
                 TensorData::from_f32("huge.bias", vec![2], &[1e20, -1e20]),
+            ],
+        ),
+        (
+            "non_finite",
+            vec![
+                TensorData::from_f32(
+                    "nan_inf.weight",
+                    vec![2, 2],
+                    &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5],
+                ),
+                TensorData::from_f32("nan_inf.bias", vec![2], &[f32::NAN, f32::INFINITY]),
             ],
         ),
     ];

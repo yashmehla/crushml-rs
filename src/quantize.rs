@@ -194,17 +194,7 @@ pub fn dequantize_int4_packed(q: &Int4PackedTensor, block_size: usize) -> Vec<f3
 
 /// Compute cosine similarity between two equal-length slices.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    let mut dot = 0.0_f64;
-    let mut na = 0.0_f64;
-    let mut nb = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = sanitize_f32(x) as f64;
-        let yf = sanitize_f32(y) as f64;
-        dot += xf * yf;
-        na += xf * xf;
-        nb += yf * yf;
-    }
-    let denom = na.sqrt() * nb.sqrt();
+    let (dot, denom) = cosine_terms(a, b);
     let sim = dot / denom.max(1e-12);
     if sim.is_finite() {
         sim.clamp(-1.0, 1.0)
