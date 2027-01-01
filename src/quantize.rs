@@ -113,25 +113,140 @@ pub fn quantize_int8_symmetric(weights: &[f32], shape: &[usize], per_channel: bo
     }
 }
 
-/// Dequantize [`Int8Tensor`] back to `f32`.
-pub fn dequantize_int8(q: &Int8Tensor, shape: &[usize]) -> Vec<f32> {
+#[inline]
+fn dequantize_int8_slice_scalar(data: &[i8], scale: f32, out: &mut [f32]) {
+    let s = scale as f64;
+    for (&v, dst) in data.iter().zip(out.iter_mut()) {
+        *dst = ((v as f64) * s).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequantize_int8_slice_avx2(data: &[i8], scale: f32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let len = data.len();
+    let chunks = len / 8;
+    let vscale = _mm256_set1_ps(scale);
+    let vmin = _mm256_set1_ps(f32::MIN);
+    let vmax = _mm256_set1_ps(f32::MAX);
+
+    let src_ptr = data.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+
+    for i in 0..chunks {
+        let offset = i * 8;
+        let bytes = _mm_loadl_epi64(src_ptr.add(offset) as *const __m128i);
+        let ints = _mm256_cvtepi8_epi32(bytes);
+        let floats = _mm256_cvtepi32_ps(ints);
+        let scaled = _mm256_mul_ps(floats, vscale);
+        let clamped = _mm256_min_ps(_mm256_max_ps(scaled, vmin), vmax);
+        _mm256_storeu_ps(dst_ptr.add(offset), clamped);
+    }
+
+    let rem = chunks * 8;
+    if rem < len {
+        dequantize_int8_slice_scalar(&data[rem..], scale, &mut out[rem..]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dequantize_int8_slice_neon(data: &[i8], scale: f32, out: &mut [f32]) {
+    use std::arch::aarch64::*;
+
+    let len = data.len();
+    let chunks = len / 8;
+    let vmin = vdupq_n_f32(f32::MIN);
+    let vmax = vdupq_n_f32(f32::MAX);
+
+    let src_ptr = data.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+
+    for i in 0..chunks {
+        let offset = i * 8;
+        let v8 = vld1_s8(src_ptr.add(offset));
+        let v16 = vmovl_s8(v8);
+        let lo32 = vmovl_s16(vget_low_s16(v16));
+        let hi32 = vmovl_s16(vget_high_s16(v16));
+
+        let flo = vmaxq_f32(
+            vminq_f32(vmulq_n_f32(vcvtq_f32_s32(lo32), scale), vmax),
+            vmin,
+        );
+        let fhi = vmaxq_f32(
+            vminq_f32(vmulq_n_f32(vcvtq_f32_s32(hi32), scale), vmax),
+            vmin,
+        );
+
+        vst1q_f32(dst_ptr.add(offset), flo);
+        vst1q_f32(dst_ptr.add(offset + 4), fhi);
+    }
+
+    let rem = chunks * 8;
+    if rem < len {
+        dequantize_int8_slice_scalar(&data[rem..], scale, &mut out[rem..]);
+    }
+}
+
+#[inline]
+fn dequantize_int8_slice(data: &[i8], scale: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was verified at runtime and slice bounds match.
+            unsafe { dequantize_int8_slice_avx2(data, scale, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and slice bounds match.
+        unsafe { dequantize_int8_slice_neon(data, scale, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    dequantize_int8_slice_scalar(data, scale, out);
+}
+
+#[cfg(test)]
+pub(crate) fn dequantize_int8_scalar(q: &Int8Tensor, shape: &[usize]) -> Vec<f32> {
+    let mut out = vec![0.0_f32; q.data.len()];
     if q.per_channel && shape.len() >= 2 && q.scales.len() == shape[0] && shape[0] > 0 {
         let cols = q.data.len() / shape[0];
-        let mut out = Vec::with_capacity(q.data.len());
         for (r, &scale) in q.scales.iter().enumerate() {
-            for &v in &q.data[r * cols..(r + 1) * cols] {
-                let val =
-                    ((v as f64) * (scale as f64)).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
-                out.push(val);
-            }
+            let start = r * cols;
+            dequantize_int8_slice_scalar(
+                &q.data[start..start + cols],
+                scale,
+                &mut out[start..start + cols],
+            );
         }
         return out;
     }
-    let scale = q.scales.first().copied().unwrap_or(1.0) as f64;
-    q.data
-        .iter()
-        .map(|&v| ((v as f64) * scale).clamp(f32::MIN as f64, f32::MAX as f64) as f32)
-        .collect()
+    let scale = q.scales.first().copied().unwrap_or(1.0);
+    dequantize_int8_slice_scalar(&q.data, scale, &mut out);
+    out
+}
+
+/// Dequantize [`Int8Tensor`] back to `f32` using SIMD acceleration with scalar fallback.
+pub fn dequantize_int8(q: &Int8Tensor, shape: &[usize]) -> Vec<f32> {
+    let mut out = vec![0.0_f32; q.data.len()];
+    if q.per_channel && shape.len() >= 2 && q.scales.len() == shape[0] && shape[0] > 0 {
+        let cols = q.data.len() / shape[0];
+        for (r, &scale) in q.scales.iter().enumerate() {
+            let start = r * cols;
+            dequantize_int8_slice(
+                &q.data[start..start + cols],
+                scale,
+                &mut out[start..start + cols],
+            );
+        }
+        return out;
+    }
+    let scale = q.scales.first().copied().unwrap_or(1.0);
+    dequantize_int8_slice(&q.data, scale, &mut out);
+    out
 }
 
 /// Quantize `weights` into signed 4-bit nibbles (`-7..=7`) packed 2 values per byte.
@@ -171,8 +286,184 @@ pub fn quantize_int4_packed(weights: &[f32], block_size: usize) -> Int4PackedTen
     }
 }
 
-/// Dequantize [`Int4PackedTensor`] back to `f32`.
-pub fn dequantize_int4_packed(q: &Int4PackedTensor, block_size: usize) -> Vec<f32> {
+#[inline]
+fn dequantize_int4_block_scalar(packed_bytes: &[u8], elem_len: usize, scale: f32, out: &mut [f32]) {
+    let s = scale as f64;
+    for (idx, &byte) in packed_bytes.iter().enumerate() {
+        let i0 = idx * 2;
+        if i0 < elem_len {
+            let v0 = ((byte & 0x0F) as i8) - 8;
+            out[i0] = ((v0 as f64) * s).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        }
+        let i1 = i0 + 1;
+        if i1 < elem_len {
+            let v1 = (((byte >> 4) & 0x0F) as i8) - 8;
+            out[i1] = ((v1 as f64) * s).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequantize_int4_block_avx2(
+    packed_bytes: &[u8],
+    elem_len: usize,
+    scale: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    // Each packed byte produces 2 f32 values; process 8 bytes (16 f32s) per iteration.
+    let full_byte_chunks = (elem_len / 16).min(packed_bytes.len() / 8);
+    let mask_lo = _mm256_set1_epi32(0x0F);
+    let offset8 = _mm256_set1_epi32(8);
+    let vscale = _mm256_set1_ps(scale);
+    let vmin = _mm256_set1_ps(f32::MIN);
+    let vmax = _mm256_set1_ps(f32::MAX);
+
+    let src_ptr = packed_bytes.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+
+    for c in 0..full_byte_chunks {
+        let byte_off = c * 8;
+        let out_off = c * 16;
+
+        let raw8 = _mm_loadl_epi64(src_ptr.add(byte_off) as *const __m128i);
+        let bytes32 = _mm256_cvtepu8_epi32(raw8);
+
+        let lo_nibbles = _mm256_sub_epi32(_mm256_and_si256(bytes32, mask_lo), offset8);
+        let hi_nibbles = _mm256_sub_epi32(_mm256_srli_epi32(bytes32, 4), offset8);
+
+        // Interleave even (lo) and odd (hi) lanes in [0..7] and [8..15] order.
+        let interleaved_lo = _mm256_unpacklo_epi32(lo_nibbles, hi_nibbles);
+        let interleaved_hi = _mm256_unpackhi_epi32(lo_nibbles, hi_nibbles);
+        let first8 = _mm256_permute2x128_si256(interleaved_lo, interleaved_hi, 0x20);
+        let second8 = _mm256_permute2x128_si256(interleaved_lo, interleaved_hi, 0x31);
+
+        let f0 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(first8), vscale), vmin),
+            vmax,
+        );
+        let f1 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(second8), vscale), vmin),
+            vmax,
+        );
+
+        _mm256_storeu_ps(dst_ptr.add(out_off), f0);
+        _mm256_storeu_ps(dst_ptr.add(out_off + 8), f1);
+    }
+
+    let done_bytes = full_byte_chunks * 8;
+    let done_elems = full_byte_chunks * 16;
+    if done_elems < elem_len {
+        dequantize_int4_block_scalar(
+            &packed_bytes[done_bytes..],
+            elem_len - done_elems,
+            scale,
+            &mut out[done_elems..],
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dequantize_int4_block_neon(
+    packed_bytes: &[u8],
+    elem_len: usize,
+    scale: f32,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    let full_byte_chunks = (elem_len / 16).min(packed_bytes.len() / 8);
+    let mask_lo = vdup_n_u8(0x0F);
+    let offset8 = vdupq_n_s16(8);
+    let vmin = vdupq_n_f32(f32::MIN);
+    let vmax = vdupq_n_f32(f32::MAX);
+
+    let src_ptr = packed_bytes.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+
+    for c in 0..full_byte_chunks {
+        let byte_off = c * 8;
+        let out_off = c * 16;
+
+        let raw8 = vld1_u8(src_ptr.add(byte_off));
+        let lo_u8 = vand_u8(raw8, mask_lo);
+        let hi_u8 = vshr_n_u8(raw8, 4);
+
+        let zipped = vzip_u8(lo_u8, hi_u8);
+        let first8_s16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(zipped.0)), offset8);
+        let second8_s16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(zipped.1)), offset8);
+
+        let f0 = vmaxq_f32(
+            vminq_f32(
+                vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(first8_s16))), scale),
+                vmax,
+            ),
+            vmin,
+        );
+        let f1 = vmaxq_f32(
+            vminq_f32(
+                vmulq_n_f32(vcvtq_f32_s32(vget_high_s16(first8_s16)), scale),
+                vmax,
+            ),
+            vmin,
+        );
+        let f2 = vmaxq_f32(
+            vminq_f32(
+                vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(second8_s16))), scale),
+                vmax,
+            ),
+            vmin,
+        );
+        let f3 = vmaxq_f32(
+            vminq_f32(
+                vmulq_n_f32(vcvtq_f32_s32(vget_high_s16(second8_s16)), scale),
+                vmax,
+            ),
+            vmin,
+        );
+
+        vst1q_f32(dst_ptr.add(out_off), f0);
+        vst1q_f32(dst_ptr.add(out_off + 4), f1);
+        vst1q_f32(dst_ptr.add(out_off + 8), f2);
+        vst1q_f32(dst_ptr.add(out_off + 12), f3);
+    }
+
+    let done_bytes = full_byte_chunks * 8;
+    let done_elems = full_byte_chunks * 16;
+    if done_elems < elem_len {
+        dequantize_int4_block_scalar(
+            &packed_bytes[done_bytes..],
+            elem_len - done_elems,
+            scale,
+            &mut out[done_elems..],
+        );
+    }
+}
+
+#[inline]
+fn dequantize_int4_block(packed_bytes: &[u8], elem_len: usize, scale: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was verified at runtime and slice bounds match.
+            unsafe { dequantize_int4_block_avx2(packed_bytes, elem_len, scale, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and slice bounds match.
+        unsafe { dequantize_int4_block_neon(packed_bytes, elem_len, scale, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    dequantize_int4_block_scalar(packed_bytes, elem_len, scale, out);
+}
+
+#[cfg(test)]
+pub(crate) fn dequantize_int4_packed_scalar(q: &Int4PackedTensor, block_size: usize) -> Vec<f32> {
     let bs = block_size.max(8);
     let mut out = Vec::with_capacity(q.len);
     for (idx, &byte) in q.packed.iter().enumerate() {
@@ -187,6 +478,52 @@ pub fn dequantize_int4_packed(q: &Int4PackedTensor, block_size: usize) -> Vec<f3
             let v1 = (((byte >> 4) & 0x0F) as i8) - 8;
             let s1 = q.scales[i1 / bs] as f64;
             out.push(((v1 as f64) * s1).clamp(f32::MIN as f64, f32::MAX as f64) as f32);
+        }
+    }
+    out
+}
+
+/// Dequantize [`Int4PackedTensor`] back to `f32` using SIMD acceleration with scalar fallback.
+pub fn dequantize_int4_packed(q: &Int4PackedTensor, block_size: usize) -> Vec<f32> {
+    let bs = block_size.max(8);
+    let mut out = vec![0.0_f32; q.len];
+    if q.len == 0 {
+        return out;
+    }
+
+    // Ensure bs is even so each block aligns cleanly on byte boundaries (2 nibbles/byte).
+    if bs % 2 == 0 {
+        let bytes_per_block = bs / 2;
+        for (block_idx, &scale) in q.scales.iter().enumerate() {
+            let elem_start = block_idx * bs;
+            if elem_start >= q.len {
+                break;
+            }
+            let elem_len = (q.len - elem_start).min(bs);
+            let byte_start = block_idx * bytes_per_block;
+            let byte_end = (byte_start + elem_len.div_ceil(2)).min(q.packed.len());
+            dequantize_int4_block(
+                &q.packed[byte_start..byte_end],
+                elem_len,
+                scale,
+                &mut out[elem_start..elem_start + elem_len],
+            );
+        }
+        return out;
+    }
+
+    for (idx, &byte) in q.packed.iter().enumerate() {
+        let i0 = idx * 2;
+        if i0 < q.len {
+            let v0 = ((byte & 0x0F) as i8) - 8;
+            let s0 = q.scales[i0 / bs] as f64;
+            out[i0] = ((v0 as f64) * s0).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        }
+        let i1 = i0 + 1;
+        if i1 < q.len {
+            let v1 = (((byte >> 4) & 0x0F) as i8) - 8;
+            let s1 = q.scales[i1 / bs] as f64;
+            out[i1] = ((v1 as f64) * s1).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
         }
     }
     out
@@ -223,4 +560,60 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
     a.iter().zip(b.iter()).fold(0.0_f64, |acc, (&x, &y)| {
         acc.max((x as f64 - y as f64).abs())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_simd_int8_parity_with_scalar() {
+        let lengths = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 64, 131, 1024];
+        for len in lengths {
+            let weights: Vec<f32> = (0..len)
+                .map(|i| ((i as f32) - (len as f32) * 0.5) * 0.0137)
+                .collect();
+            let shape = if len >= 4 && len % 4 == 0 {
+                vec![4, len / 4]
+            } else {
+                vec![len]
+            };
+
+            for per_ch in [false, true] {
+                let q = quantize_int8_symmetric(&weights, &shape, per_ch);
+                let simd_out = dequantize_int8(&q, &shape);
+                let scalar_out = dequantize_int8_scalar(&q, &shape);
+                assert_eq!(simd_out.len(), scalar_out.len());
+                for (idx, (&a, &b)) in simd_out.iter().zip(scalar_out.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-6,
+                        "INT8 mismatch at len={len}, per_ch={per_ch}, idx={idx}: simd={a}, scalar={b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_simd_int4_parity_with_scalar() {
+        let lengths = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130, 1024];
+        for len in lengths {
+            let weights: Vec<f32> = (0..len)
+                .map(|i| ((i as f32) - (len as f32) * 0.5) * 0.0219)
+                .collect();
+
+            for block_size in [8, 16, 32, 33] {
+                let q = quantize_int4_packed(&weights, block_size);
+                let simd_out = dequantize_int4_packed(&q, block_size);
+                let scalar_out = dequantize_int4_packed_scalar(&q, block_size);
+                assert_eq!(simd_out.len(), scalar_out.len());
+                for (idx, (&a, &b)) in simd_out.iter().zip(scalar_out.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-6,
+                        "INT4 mismatch at len={len}, block={block_size}, idx={idx}: simd={a}, scalar={b}"
+                    );
+                }
+            }
+        }
+    }
 }
