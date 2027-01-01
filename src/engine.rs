@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::codegen::{generate_rust_snippet, generate_ts_web_snippet};
 use crate::quantize::{
-    cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
-    max_abs_diff, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
+    dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
+    quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crate::safetensors::{read_safetensors, write_safetensors, DType, TensorData};
+use crate::safetensors::{DType, SafetensorsReader, SafetensorsWriter, TensorData, TensorInfo};
 
 /// Configuration for a `crushml` quantization sweep.
 #[derive(Debug, Clone)]
@@ -85,16 +85,131 @@ pub struct FlipRecord {
     pub variant: String,
 }
 
-#[derive(Clone)]
-struct DecodedTensor {
-    name: String,
-    shape: Vec<usize>,
-    values: Vec<f32>,
+/// Where tensors come from: a file read on demand, or the generated demo model.
+enum TensorSource {
+    File(SafetensorsReader),
+    Memory(Vec<TensorData>),
 }
 
-enum ParsedTensor {
-    Float(DecodedTensor),
-    Passthrough(TensorData),
+impl TensorSource {
+    fn infos(&self) -> Vec<TensorInfo> {
+        match self {
+            TensorSource::File(reader) => reader.tensors.clone(),
+            TensorSource::Memory(tensors) => tensors
+                .iter()
+                .map(|t| TensorInfo::new(&t.name, t.dtype.clone(), t.shape.clone(), t.raw.len()))
+                .collect(),
+        }
+    }
+
+    fn read(&mut self, index: usize) -> Result<TensorData, String> {
+        match self {
+            TensorSource::File(reader) => reader.read(index),
+            TensorSource::Memory(tensors) => Ok(tensors[index].clone()),
+        }
+    }
+}
+
+const INT4_BLOCK_SIZE: usize = 32;
+const LATENCY_RUNS: usize = 12;
+
+/// Positions of each variant in the per-variant arrays.
+const FP32: usize = 0;
+const FP16: usize = 1;
+const INT8_TENSOR: usize = 2;
+const INT8_CHANNEL: usize = 3;
+const INT4: usize = 4;
+
+/// (report name, dtype label, file name) for each variant.
+const VARIANTS: [(&str, &str, &str); 5] = [
+    ("fp32_baseline", "F32", "model_fp32.safetensors"),
+    ("fp16", "F16", "model_fp16.safetensors"),
+    ("int8_tensor", "I8", "model_int8_tensor.safetensors"),
+    ("int8_channel", "I8", "model_int8_channel.safetensors"),
+    ("int4_packed", "I4_PACKED", "model_int4_packed.safetensors"),
+];
+
+fn element_size(dtype: &DType) -> usize {
+    match dtype {
+        DType::F64 => 8,
+        DType::F32 => 4,
+        DType::F16 | DType::BF16 => 2,
+        _ => 1,
+    }
+}
+
+/// Number of scales `quantize_int8_symmetric` returns for a tensor of this shape.
+fn int8_scale_count(shape: &[usize], per_channel: bool) -> usize {
+    if per_channel && shape.len() >= 2 && shape[0] > 0 {
+        shape[0]
+    } else {
+        1
+    }
+}
+
+/// The tensors a variant's file will hold for one floating-point input tensor.
+fn declare_outputs(variant: usize, t: &TensorInfo) -> Vec<TensorInfo> {
+    let n = t.byte_len / element_size(&t.dtype);
+    let data = |dtype: DType, bytes: usize| TensorInfo::new(&t.name, dtype, t.shape.clone(), bytes);
+    let scale = |count: usize| {
+        TensorInfo::new(
+            format!("{}.scale", t.name),
+            DType::F32,
+            vec![count],
+            count * 4,
+        )
+    };
+    match variant {
+        FP32 => vec![data(DType::F32, n * 4)],
+        FP16 => vec![data(DType::F16, n * 2)],
+        INT8_TENSOR => vec![data(DType::I8, n), scale(1)],
+        INT8_CHANNEL => vec![data(DType::I8, n), scale(int8_scale_count(&t.shape, true))],
+        _ => {
+            let packed = n.div_ceil(2);
+            vec![
+                TensorInfo::new(&t.name, DType::U8, vec![packed], packed),
+                scale(n.div_ceil(INT4_BLOCK_SIZE)),
+            ]
+        }
+    }
+}
+
+/// Running totals for one variant, filled tensor by tensor.
+#[derive(Default, Clone)]
+struct Drift {
+    dot: f64,
+    norm_base: f64,
+    norm_recon: f64,
+    max_abs_diff: f64,
+}
+
+impl Drift {
+    // Same additions in the same order as `cosine_similarity` over the
+    // concatenated tensors, so the result is bit for bit the same.
+    fn add(&mut self, base: &[f32], recon: &[f32]) {
+        for (&x, &y) in base.iter().zip(recon.iter()) {
+            let xf = x as f64;
+            let yf = y as f64;
+            self.dot += xf * yf;
+            self.norm_base += xf * xf;
+            self.norm_recon += yf * yf;
+        }
+        self.max_abs_diff = self.max_abs_diff.max(max_abs_diff(base, recon));
+    }
+
+    fn cosine(&self) -> f64 {
+        self.dot / (self.norm_base.sqrt() * self.norm_recon.sqrt()).max(1e-12)
+    }
+}
+
+/// Time `work` and add each run's duration to the variant's running totals.
+fn add_latency<F: Fn()>(totals: &mut [f64; LATENCY_RUNS], work: F) {
+    work();
+    for total in totals.iter_mut() {
+        let t0 = Instant::now();
+        work();
+        *total += t0.elapsed().as_secs_f64() * 1000.0;
+    }
 }
 
 fn lcg_next(state: &mut u64) -> f32 {
@@ -125,47 +240,70 @@ fn generate_demo_tensors(seed: u64) -> Vec<TensorData> {
         .collect()
 }
 
-fn mlp_forward(inputs: &[Vec<f32>], decoded: &[DecodedTensor]) -> Vec<Vec<f32>> {
-    // Expects pairs of (weight [out, in], bias [out]) in layer order
-    let mut layers: Vec<(&[f32], &[f32], usize, usize)> = Vec::new();
+/// A `weight [out, in]` followed by a `bias [out]`, as positions in the tensor list.
+struct Layer {
+    weight: usize,
+    bias: usize,
+    out_dim: usize,
+    in_dim: usize,
+}
+
+fn find_layers(infos: &[TensorInfo], floats: &[usize]) -> Vec<Layer> {
+    let mut layers = Vec::new();
     let mut idx = 0;
-    while idx + 1 < decoded.len() {
-        let w = &decoded[idx];
-        let b = &decoded[idx + 1];
+    while idx + 1 < floats.len() {
+        let w = &infos[floats[idx]];
+        let b = &infos[floats[idx + 1]];
         if w.shape.len() == 2 && b.shape.len() == 1 && w.shape[0] == b.shape[0] {
-            layers.push((&w.values, &b.values, w.shape[0], w.shape[1]));
+            layers.push(Layer {
+                weight: floats[idx],
+                bias: floats[idx + 1],
+                out_dim: w.shape[0],
+                in_dim: w.shape[1],
+            });
             idx += 2;
         } else {
             idx += 1;
         }
     }
-    if layers.is_empty() {
-        return Vec::new();
-    }
+    layers
+}
 
+/// Whether an input of width `in_dim` can pass through every layer.
+fn layers_connect(layers: &[Layer], in_dim: usize) -> bool {
+    let mut width = in_dim;
+    for layer in layers {
+        if layer.in_dim != width {
+            return false;
+        }
+        width = layer.out_dim;
+    }
+    !layers.is_empty() && width > 0
+}
+
+fn layer_forward(
+    inputs: &[Vec<f32>],
+    weight: &[f32],
+    bias: &[f32],
+    layer: &Layer,
+    relu: bool,
+) -> Vec<Vec<f32>> {
     inputs
         .par_iter()
-        .map(|x| {
-            let mut h = x.clone();
-            for (l_idx, &(w, b, out_d, in_d)) in layers.iter().enumerate() {
-                if h.len() != in_d {
-                    return Vec::new();
+        .map(|h| {
+            let mut next = Vec::with_capacity(layer.out_dim);
+            for o in 0..layer.out_dim {
+                let row = &weight[o * layer.in_dim..(o + 1) * layer.in_dim];
+                let mut sum = bias[o];
+                for (&wi, &xi) in row.iter().zip(h.iter()) {
+                    sum += wi * xi;
                 }
-                let mut next = Vec::with_capacity(out_d);
-                for o in 0..out_d {
-                    let row = &w[o * in_d..(o + 1) * in_d];
-                    let mut sum = b[o];
-                    for (&wi, &xi) in row.iter().zip(h.iter()) {
-                        sum += wi * xi;
-                    }
-                    if l_idx + 1 < layers.len() {
-                        sum = sum.max(0.0);
-                    }
-                    next.push(sum);
+                if relu {
+                    sum = sum.max(0.0);
                 }
-                h = next;
+                next.push(sum);
             }
-            h
+            next
         })
         .collect()
 }
@@ -177,21 +315,6 @@ fn argmax(logits: &[f32]) -> usize {
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
         .unwrap_or(0)
-}
-
-fn measure_latency<F: Fn()>(runs: usize, f: F) -> (f64, f64) {
-    f();
-    let mut times = Vec::with_capacity(runs.max(5));
-    for _ in 0..runs.max(5) {
-        let t0 = Instant::now();
-        f();
-        times.push(t0.elapsed().as_secs_f64() * 1000.0);
-    }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p50 = times[times.len() / 2];
-    let p95_idx = ((times.len() as f64) * 0.95).floor() as usize;
-    let p95 = times[p95_idx.min(times.len() - 1)];
-    (round4(p50), round4(p95))
 }
 
 fn round2(v: f64) -> f64 {
@@ -253,117 +376,210 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     let run_dir = config.output_dir.join(&run_id);
     fs::create_dir_all(&run_dir).map_err(|e| format!("Cannot create output dir: {e}"))?;
 
-    let (source_label, raw_tensors) = if config.demo {
+    let (source_label, mut source) = if config.demo {
         (
             "demo_mlp_safetensors (64-256-128-8)".to_string(),
-            generate_demo_tensors(config.seed),
+            TensorSource::Memory(generate_demo_tensors(config.seed)),
         )
     } else {
         let p = config
             .model_path
             .as_ref()
             .ok_or_else(|| "Provide a .safetensors path or pass --demo".to_string())?;
-        (p.display().to_string(), read_safetensors(p)?)
+        (
+            p.display().to_string(),
+            TensorSource::File(SafetensorsReader::open(p)?),
+        )
     };
 
-    if raw_tensors.is_empty() {
+    let infos = source.infos();
+    if infos.is_empty() {
         return Err("Input file contains 0 tensors.".into());
     }
-
-    let parsed: Vec<ParsedTensor> = raw_tensors
-        .par_iter()
-        .map(|t| {
-            if t.dtype.is_float() {
-                let values = t.to_f32()?;
-                Ok(ParsedTensor::Float(DecodedTensor {
-                    name: t.name.clone(),
-                    shape: t.shape.clone(),
-                    values,
-                }))
-            } else {
-                Ok(ParsedTensor::Passthrough(t.clone()))
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let mut decoded: Vec<DecodedTensor> = Vec::new();
-    let mut passthrough: Vec<TensorData> = Vec::new();
-    for item in parsed {
-        match item {
-            ParsedTensor::Float(d) => decoded.push(d),
-            ParsedTensor::Passthrough(p) => passthrough.push(p),
-        }
-    }
-    if decoded.is_empty() {
+    let (floats, passthrough): (Vec<usize>, Vec<usize>) =
+        (0..infos.len()).partition(|&i| infos[i].dtype.is_float());
+    if floats.is_empty() {
         return Err("Input file contains no floating-point weight tensors.".into());
     }
 
-    let total_params: usize = decoded.iter().map(|t| t.values.len()).sum::<usize>()
-        + passthrough.iter().map(|t| t.numel()).sum::<usize>();
-
-    // Baseline FP32 safetensors (or original file size when non-demo)
-    let mut fp32_tensors: Vec<TensorData> = decoded
+    let total_params: usize = floats
         .iter()
-        .map(|t| TensorData::from_f32(&t.name, t.shape.clone(), &t.values))
+        .map(|&i| infos[i].byte_len / element_size(&infos[i].dtype))
+        .sum::<usize>()
+        + passthrough
+            .iter()
+            .map(|&i| infos[i].shape.iter().product::<usize>())
+            .sum::<usize>();
+
+    // Each output's header is written first, so its tensors are declared here.
+    let paths: Vec<PathBuf> = VARIANTS.iter().map(|v| run_dir.join(v.2)).collect();
+    let mut writers = Vec::with_capacity(VARIANTS.len());
+    for (variant, path) in paths.iter().enumerate() {
+        let mut declared: Vec<TensorInfo> = floats
+            .iter()
+            .flat_map(|&i| declare_outputs(variant, &infos[i]))
+            .collect();
+        declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
+        writers.push(SafetensorsWriter::create(path, &declared, None)?);
+    }
+
+    // Optional demo forward-pass probe if tensors form an MLP
+    let first = &infos[floats[0]];
+    let in_dim = if first.shape.len() == 2 {
+        first.shape[1]
+    } else {
+        64
+    };
+    let mut rng = config.seed ^ 0xA5A5_5A5A_1234_5678;
+    let probe_inputs: Vec<Vec<f32>> = (0..128)
+        .map(|_| (0..in_dim).map(|_| lcg_next(&mut rng)).collect())
         .collect();
-    fp32_tensors.extend(passthrough.iter().cloned());
-    let fp32_path = run_dir.join("model_fp32.safetensors");
-    let fp32_bytes = write_safetensors(&fp32_path, &fp32_tensors, None)?;
+    let layers = find_layers(&infos, &floats);
+    let has_mlp_eval = layers_connect(&layers, in_dim);
+
+    let mut drift = vec![Drift::default(); VARIANTS.len()];
+    let mut latency = vec![[0.0_f64; LATENCY_RUNS]; VARIANTS.len()];
+    let mut activations: Vec<Vec<Vec<f32>>> = vec![probe_inputs; VARIANTS.len()];
+    let mut next_layer = 0;
+    // The current layer's weights, one per variant, until its bias arrives.
+    let mut pending_weights: Vec<Vec<f32>> = Vec::new();
+
+    // One tensor at a time: load it, quantize it, write it, then drop it.
+    for &index in &floats {
+        let input = source.read(index)?;
+        let values = input.to_f32()?;
+        let shape = &input.shape;
+        let name = &input.name;
+
+        // FP32
+        let fp32 = TensorData::from_f32(name, shape.clone(), &values);
+        writers[FP32].push(&fp32.raw)?;
+
+        // FP16
+        let fp16 = quantize_fp16_bytes(&values);
+        writers[FP16].push(&fp16)?;
+
+        // INT8 (per-tensor & per-channel)
+        let mut int8 = Vec::with_capacity(2);
+        for (variant, per_channel) in [(INT8_TENSOR, false), (INT8_CHANNEL, true)] {
+            let q = quantize_int8_symmetric(&values, shape, per_channel);
+            let raw: Vec<u8> = q.data.iter().map(|&v| v as u8).collect();
+            writers[variant].push(&raw)?;
+            writers[variant].push(&TensorData::from_f32("", vec![], &q.scales).raw)?;
+            int8.push((dequantize_int8(&q, shape), raw));
+        }
+
+        // Packed INT4 (2 weights per byte)
+        let q4 = quantize_int4_packed(&values, INT4_BLOCK_SIZE);
+        writers[INT4].push(&q4.packed)?;
+        writers[INT4].push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;
+
+        let (int8_channel, int8_channel_raw) = int8.pop().expect("two INT8 variants");
+        let (int8_tensor, int8_tensor_raw) = int8.pop().expect("two INT8 variants");
+        let recon: [Vec<f32>; 5] = [
+            values.clone(),
+            dequantize_fp16_bytes(&fp16),
+            int8_tensor,
+            int8_channel,
+            dequantize_int4_packed(&q4, INT4_BLOCK_SIZE),
+        ];
+        for (d, r) in drift.iter_mut().zip(recon.iter()) {
+            d.add(&values, r);
+        }
+
+        // Without a runnable MLP, latency is the time to read the weights back.
+        add_latency(&mut latency[FP16], || {
+            std::hint::black_box(dequantize_fp16_bytes(&fp16).into_iter().sum::<f32>());
+        });
+        if !has_mlp_eval {
+            add_latency(&mut latency[FP32], || {
+                let s: f32 = fp32
+                    .raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .sum();
+                std::hint::black_box(s);
+            });
+            for (variant, raw) in [
+                (INT8_TENSOR, &int8_tensor_raw),
+                (INT8_CHANNEL, &int8_channel_raw),
+            ] {
+                add_latency(&mut latency[variant], || {
+                    std::hint::black_box(raw.iter().map(|&b| (b as i8) as f32).sum::<f32>());
+                });
+            }
+            add_latency(&mut latency[INT4], || {
+                let s: f32 = q4
+                    .packed
+                    .iter()
+                    .map(|&b| (((b & 0x0F) as i8) - 8) as f32)
+                    .sum();
+                std::hint::black_box(s);
+            });
+            continue;
+        }
+
+        let Some(layer) = layers.get(next_layer) else {
+            continue;
+        };
+        if index == layer.weight {
+            pending_weights = recon.into();
+        } else if index == layer.bias {
+            let relu = next_layer + 1 < layers.len();
+            for (variant, (w, b)) in pending_weights.iter().zip(recon.iter()).enumerate() {
+                let inputs = &activations[variant];
+                if variant != FP16 {
+                    add_latency(&mut latency[variant], || {
+                        std::hint::black_box(layer_forward(inputs, w, b, layer, relu));
+                    });
+                }
+                activations[variant] = layer_forward(inputs, w, b, layer, relu);
+            }
+            pending_weights.clear();
+            next_layer += 1;
+        }
+    }
+
+    // Non-float tensors are copied unchanged into every output.
+    for &index in &passthrough {
+        let tensor = source.read(index)?;
+        for writer in &mut writers {
+            writer.push(&tensor.raw)?;
+        }
+    }
+    let sizes = writers
+        .into_iter()
+        .map(SafetensorsWriter::finish)
+        .collect::<Result<Vec<u64>, String>>()?;
+
+    let fp32_path = paths[FP32].clone();
+    let fp32_bytes = sizes[FP32];
+    // Baseline FP32 safetensors (or original file size when non-demo)
     let baseline_kb = if let Some(p) = &config.model_path {
         round2(fs::metadata(p).map(|m| m.len()).unwrap_or(fp32_bytes) as f64 / 1024.0)
     } else {
         round2(fp32_bytes as f64 / 1024.0)
     };
 
-    // Optional demo forward-pass probe if tensors form an MLP
-    let in_dim = decoded
-        .first()
-        .and_then(|t| {
-            if t.shape.len() == 2 {
-                Some(t.shape[1])
-            } else {
-                None
-            }
-        })
-        .unwrap_or(64);
-    let mut rng = config.seed ^ 0xA5A5_5A5A_1234_5678;
-    let probe_inputs: Vec<Vec<f32>> = (0..128)
-        .map(|_| (0..in_dim).map(|_| lcg_next(&mut rng)).collect())
-        .collect();
-    let base_logits = mlp_forward(&probe_inputs, &decoded);
-    let has_mlp_eval = !base_logits.is_empty() && !base_logits[0].is_empty();
-    let base_preds: Vec<usize> = base_logits.iter().map(|l| argmax(l)).collect();
-
+    let base_preds: Vec<usize> = activations[FP32].iter().map(|l| argmax(l)).collect();
     let mut variants = Vec::new();
     let mut best_flips: Vec<FlipRecord> = Vec::new();
     let mut variant_artifacts: BTreeMap<String, PathBuf> = BTreeMap::new();
 
-    let flat_base: Vec<f32> = decoded
-        .iter()
-        .flat_map(|t| t.values.iter().copied())
-        .collect();
-
-    // Helper closure to evaluate a reconstructed tensor list
-    let mut record_variant = |name: &str,
-                              dtype_label: &str,
-                              artifact_path: PathBuf,
-                              size_bytes: u64,
-                              recon: Vec<DecodedTensor>,
-                              work_fn: &dyn Fn()| {
-        let kb = round2(size_bytes as f64 / 1024.0);
+    for (variant, &(name, dtype_label, _)) in VARIANTS.iter().enumerate() {
+        let kb = round2(sizes[variant] as f64 / 1024.0);
         let saved = round2((1.0 - (kb / baseline_kb.max(1e-6))) * 100.0);
-        let flat_recon: Vec<f32> = recon
-            .iter()
-            .flat_map(|t| t.values.iter().copied())
-            .collect();
-        let cos = round6(cosine_similarity(&flat_base, &flat_recon));
-        let mad = round6(max_abs_diff(&flat_base, &flat_recon));
+        let cos = round6(drift[variant].cosine());
+        let mad = round6(drift[variant].max_abs_diff);
 
-        let (p50, p95) = measure_latency(12, work_fn);
+        let mut times = latency[variant];
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = round4(times[LATENCY_RUNS / 2]);
+        let p95_idx = ((LATENCY_RUNS as f64) * 0.95).floor() as usize;
+        let p95 = round4(times[p95_idx.min(LATENCY_RUNS - 1)]);
 
         let (acc, acc_delta, flips_cnt, flips) = if has_mlp_eval {
-            let logits = mlp_forward(&probe_inputs, &recon);
-            let preds: Vec<usize> = logits.iter().map(|l| argmax(l)).collect();
+            let preds: Vec<usize> = activations[variant].iter().map(|l| argmax(l)).collect();
             let mut match_cnt = 0usize;
             let mut flip_list = Vec::new();
             for (i, (&bp, &cp)) in base_preds.iter().zip(preds.iter()).enumerate() {
@@ -393,6 +609,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         if !flips.is_empty() && best_flips.is_empty() {
             best_flips = flips;
         }
+        let artifact_path = paths[variant].clone();
         variant_artifacts.insert(name.to_string(), artifact_path.clone());
         variants.push(VariantReport {
             variant: name.to_string(),
@@ -408,186 +625,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             p95_ms: p95,
             artifact: artifact_path.display().to_string(),
         });
-    };
-
-    // 1. FP32 baseline
-    record_variant(
-        "fp32_baseline",
-        "F32",
-        fp32_path.clone(),
-        fp32_bytes,
-        decoded
-            .iter()
-            .map(|t| DecodedTensor {
-                name: t.name.clone(),
-                shape: t.shape.clone(),
-                values: t.values.clone(),
-            })
-            .collect(),
-        &|| {
-            if has_mlp_eval {
-                let _ = mlp_forward(&probe_inputs, &decoded);
-            } else {
-                let s: f32 = fp32_tensors
-                    .par_iter()
-                    .filter(|t| t.dtype == DType::F32)
-                    .map(|t| {
-                        t.raw
-                            .chunks_exact(4)
-                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .sum::<f32>()
-                    })
-                    .sum();
-                std::hint::black_box(s);
-            }
-        },
-    );
-
-    // 2. FP16
-    let mut fp16_tensors: Vec<TensorData> = decoded
-        .par_iter()
-        .map(|t| TensorData {
-            name: t.name.clone(),
-            dtype: DType::F16,
-            shape: t.shape.clone(),
-            raw: quantize_fp16_bytes(&t.values),
-        })
-        .collect();
-    let fp16_recon: Vec<DecodedTensor> = fp16_tensors
-        .par_iter()
-        .map(|t| DecodedTensor {
-            name: t.name.clone(),
-            shape: t.shape.clone(),
-            values: dequantize_fp16_bytes(&t.raw),
-        })
-        .collect();
-    fp16_tensors.extend(passthrough.iter().cloned());
-    let fp16_path = run_dir.join("model_fp16.safetensors");
-    let fp16_bytes = write_safetensors(&fp16_path, &fp16_tensors, None)?;
-    record_variant("fp16", "F16", fp16_path, fp16_bytes, fp16_recon, &|| {
-        let s: f32 = fp16_tensors
-            .par_iter()
-            .filter(|t| t.dtype == DType::F16)
-            .map(|t| dequantize_fp16_bytes(&t.raw).into_iter().sum::<f32>())
-            .sum();
-        std::hint::black_box(s);
-    });
-
-    // 3 & 4. INT8 (per-tensor & per-channel)
-    for (vname, per_ch) in [("int8_tensor", false), ("int8_channel", true)] {
-        let pairs: Vec<(TensorData, TensorData, DecodedTensor)> = decoded
-            .par_iter()
-            .map(|t| {
-                let q = quantize_int8_symmetric(&t.values, &t.shape, per_ch);
-                let dq = dequantize_int8(&q, &t.shape);
-                let raw_i8: Vec<u8> = q.data.iter().map(|&v| v as u8).collect();
-                let td = TensorData {
-                    name: t.name.clone(),
-                    dtype: DType::I8,
-                    shape: t.shape.clone(),
-                    raw: raw_i8,
-                };
-                let sc = TensorData::from_f32(
-                    format!("{}.scale", t.name),
-                    vec![q.scales.len()],
-                    &q.scales,
-                );
-                let rec = DecodedTensor {
-                    name: t.name.clone(),
-                    shape: t.shape.clone(),
-                    values: dq,
-                };
-                (td, sc, rec)
-            })
-            .collect();
-        let mut st_tensors = Vec::with_capacity(pairs.len() * 2 + passthrough.len());
-        let mut recon = Vec::with_capacity(pairs.len());
-        for (td, sc, rec) in pairs {
-            st_tensors.push(td);
-            st_tensors.push(sc);
-            recon.push(rec);
-        }
-        st_tensors.extend(passthrough.iter().cloned());
-        let path = run_dir.join(format!("model_{vname}.safetensors"));
-        let bytes = write_safetensors(&path, &st_tensors, None)?;
-        let st_ref = &st_tensors;
-        let recon_ref = &recon;
-        record_variant(vname, "I8", path, bytes, recon.clone(), &|| {
-            if has_mlp_eval {
-                let _ = mlp_forward(&probe_inputs, recon_ref);
-            } else {
-                let s: f32 = st_ref
-                    .par_iter()
-                    .filter(|t| t.dtype == DType::I8)
-                    .map(|t| t.raw.iter().map(|&b| (b as i8) as f32).sum::<f32>())
-                    .sum();
-                std::hint::black_box(s);
-            }
-        });
     }
-
-    // 5. Packed INT4 (2 weights per byte, block=32)
-    let block_size = 32usize;
-    let pairs4: Vec<(TensorData, TensorData, DecodedTensor)> = decoded
-        .par_iter()
-        .map(|t| {
-            let q4 = quantize_int4_packed(&t.values, block_size);
-            let dq4 = dequantize_int4_packed(&q4, block_size);
-            let td = TensorData {
-                name: t.name.clone(),
-                dtype: DType::U8,
-                shape: vec![q4.packed.len()],
-                raw: q4.packed,
-            };
-            let sc = TensorData::from_f32(
-                format!("{}.scale", t.name),
-                vec![q4.scales.len()],
-                &q4.scales,
-            );
-            let rec = DecodedTensor {
-                name: t.name.clone(),
-                shape: t.shape.clone(),
-                values: dq4,
-            };
-            (td, sc, rec)
-        })
-        .collect();
-    let mut int4_tensors = Vec::with_capacity(pairs4.len() * 2 + passthrough.len());
-    let mut int4_recon = Vec::with_capacity(pairs4.len());
-    for (td, sc, rec) in pairs4 {
-        int4_tensors.push(td);
-        int4_tensors.push(sc);
-        int4_recon.push(rec);
-    }
-    int4_tensors.extend(passthrough.iter().cloned());
-    let int4_path = run_dir.join("model_int4_packed.safetensors");
-    let int4_bytes = write_safetensors(&int4_path, &int4_tensors, None)?;
-    let int4_st_ref = &int4_tensors;
-    let int4_ref = &int4_recon;
-    record_variant(
-        "int4_packed",
-        "I4_PACKED",
-        int4_path,
-        int4_bytes,
-        int4_recon.clone(),
-        &|| {
-            if has_mlp_eval {
-                let _ = mlp_forward(&probe_inputs, int4_ref);
-            } else {
-                let s: f32 = int4_st_ref
-                    .par_iter()
-                    .filter(|t| t.dtype == DType::U8)
-                    .map(|t| {
-                        t.raw
-                            .iter()
-                            .map(|&b| (((b & 0x0F) as i8) - 8) as f32)
-                            .sum::<f32>()
-                    })
-                    .sum();
-                std::hint::black_box(s);
-            }
-        },
-    );
 
     let best = variants
         .iter()
@@ -630,7 +668,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         run_id,
         source_model: source_label,
         backend: "rust-safetensors".to_string(),
-        tensor_count: raw_tensors.len(),
+        tensor_count: infos.len(),
         total_params,
         recommended_variant: best.variant.clone(),
         baseline_size_kb: baseline_kb,

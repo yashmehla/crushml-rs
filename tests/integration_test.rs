@@ -471,4 +471,86 @@ fn test_results_json_schema_roundtrip_and_nan_inf_safety() {
             );
         }
     }
+/// Writes every variant from tensors held in memory, the way the sweep did
+/// before it streamed, and checks the streamed files against them.
+#[test]
+fn test_streamed_outputs_match_in_memory_quantization() {
+    let dir = std::env::temp_dir().join(format!("crushml-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("model.safetensors");
+
+    let ramp = |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * 0.37).sin() * 0.2).collect() };
+    let ids = TensorData {
+        name: "ids".into(),
+        dtype: DType::I64,
+        shape: vec![3],
+        raw: (0..24).collect(),
+    };
+    write_safetensors(
+        &model,
+        &[
+            TensorData::from_f32("a.weight", vec![5, 71], &ramp(355)),
+            TensorData::from_f32("a.bias", vec![5], &ramp(5)),
+            ids.clone(),
+        ],
+        None,
+    )
+    .unwrap();
+
+    let result = run_crush(&CrushConfig {
+        model_path: Some(model.clone()),
+        output_dir: dir.join("out"),
+        ..CrushConfig::default()
+    })
+    .unwrap();
+
+    // Name order, floating-point tensors first and the rest after them.
+    let floats: Vec<TensorData> = read_safetensors(&model)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.dtype.is_float())
+        .collect();
+    let mut int8 = Vec::new();
+    let mut int4 = Vec::new();
+    for t in &floats {
+        let values = t.to_f32().unwrap();
+        let q = quantize_int8_symmetric(&values, &t.shape, true);
+        int8.push(TensorData {
+            dtype: DType::I8,
+            raw: q.data.iter().map(|&v| v as u8).collect(),
+            ..t.clone()
+        });
+        int8.push(TensorData::from_f32(
+            format!("{}.scale", t.name),
+            vec![q.scales.len()],
+            &q.scales,
+        ));
+        let q4 = quantize_int4_packed(&values, 32);
+        int4.push(TensorData {
+            name: t.name.clone(),
+            dtype: DType::U8,
+            shape: vec![q4.packed.len()],
+            raw: q4.packed,
+        });
+        int4.push(TensorData::from_f32(
+            format!("{}.scale", t.name),
+            vec![q4.scales.len()],
+            &q4.scales,
+        ));
+    }
+
+    for (file, mut expected) in [
+        ("model_int8_channel.safetensors", int8),
+        ("model_int4_packed.safetensors", int4),
+    ] {
+        expected.push(ids.clone());
+        let reference = dir.join(file);
+        write_safetensors(&reference, &expected, None).unwrap();
+        let streamed = std::path::Path::new(&result.output_dir).join(file);
+        assert!(
+            std::fs::read(streamed).unwrap() == std::fs::read(reference).unwrap(),
+            "{file} differs"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

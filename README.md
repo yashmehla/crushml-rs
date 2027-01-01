@@ -148,6 +148,52 @@ Detailed week-by-week plan in [**ROADMAP.md**](ROADMAP.md):
 
 ---
 
+## FAQ & Troubleshooting
+
+**Which tensor dtypes get quantized?**
+Floating-point tensors (`F64`, `F32`, `F16`, `BF16`) are decoded and swept
+through the `fp32_baseline`, `fp16`, `int8_tensor`, `int8_channel`, and
+`int4_packed` variants. Everything else is left alone (see below).
+
+**Why are non-float tensors preserved verbatim?**
+Tensors like `I64` `embeddings.position_ids`, other integer tensors, and
+`BOOL` tensors hold exact values — indices and flags, not weights.
+Quantizing them would corrupt those values, so they are copied unchanged
+into every variant. That also means they still count toward each
+variant's size, which is worth remembering if a model has large
+non-float tensors and the size does not shrink as much as expected.
+
+**How is `recommended_variant` chosen?**
+It is the smallest variant whose cosine similarity drop
+(`1 - cosine_sim`) is within `--max-drop`. If no smaller variant stays
+within that budget, the recommendation falls back to `fp32_baseline`.
+
+**How do I use `--max-drop`?**
+Pass it to `run` to set that budget (default `0.015`):
+
+```bash
+# Stricter: only accept a variant that stays very close to FP32
+crushml run model.safetensors --max-drop 0.005
+
+# Looser: allow a smaller variant with a bigger fidelity drop
+crushml run model.safetensors --max-drop 0.03
+```
+
+**The recommendation is `fp32_baseline`. Is something broken?**
+Probably not — it means every smaller variant dropped more cosine
+similarity than `--max-drop` allows. Check the Cosine Sim column in the
+results table, then either raise `--max-drop` or keep the baseline.
+
+**I get "Input file contains no floating-point weight tensors."**
+The file has no `F64`/`F32`/`F16`/`BF16` tensors to quantize, so there
+is nothing to sweep. Check that you pointed `crushml` at the model's
+weight file (for example `model.safetensors`), not a config or index file.
+
+Still stuck? See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a
+problem, and [ROADMAP.md](ROADMAP.md) for what is planned next.
+
+---
+
 ## Development & Contributing
 
 ```bash

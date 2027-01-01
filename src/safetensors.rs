@@ -12,8 +12,9 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
@@ -144,61 +145,206 @@ impl TensorData {
     }
 }
 
-/// Parse a `.safetensors` file from disk.
-pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    if bytes.len() < 8 {
-        return Err("Invalid safetensors file: shorter than 8-byte header length".into());
-    }
-    let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-    let header_end = 8usize
-        .checked_add(header_len)
-        .ok_or_else(|| "Safetensors header length overflow".to_string())?;
-    if header_end > bytes.len() {
-        return Err("Invalid safetensors file: truncated header".into());
-    }
+/// Name, type, shape and payload size of a tensor, without its data.
+#[derive(Debug, Clone)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    pub byte_len: usize,
+}
 
-    let header_str = std::str::from_utf8(&bytes[8..header_end])
-        .map_err(|e| format!("Invalid UTF-8 safetensors header: {e}"))?;
-    let raw_map: BTreeMap<String, serde_json::Value> =
-        serde_json::from_str(header_str).map_err(|e| format!("Malformed JSON header: {e}"))?;
-
-    let payload = &bytes[header_end..];
-    let mut tensors = Vec::new();
-    for (name, val) in raw_map {
-        if name == "__metadata__" {
-            continue;
-        }
-        let entry: TensorHeaderEntry = serde_json::from_value(val)
-            .map_err(|e| format!("Invalid tensor entry '{name}': {e}"))?;
-        let dtype = match entry.dtype.as_str() {
-            "F64" => DType::F64,
-            "F32" => DType::F32,
-            "F16" => DType::F16,
-            "BF16" => DType::BF16,
-            "I64" => DType::I64,
-            "I32" => DType::I32,
-            "I16" => DType::I16,
-            "I8" => DType::I8,
-            "U64" => DType::U64,
-            "U32" => DType::U32,
-            "U16" => DType::U16,
-            "U8" => DType::U8,
-            "BOOL" => DType::BOOL,
-            other => return Err(format!("Unsupported dtype '{other}' on tensor '{name}'")),
-        };
-        let [start, end] = entry.data_offsets;
-        if end < start || end > payload.len() {
-            return Err(format!("Out-of-bounds offsets for tensor '{name}'"));
-        }
-        tensors.push(TensorData {
-            name,
+impl TensorInfo {
+    pub fn new(name: impl Into<String>, dtype: DType, shape: Vec<usize>, byte_len: usize) -> Self {
+        Self {
+            name: name.into(),
             dtype,
-            shape: entry.shape,
-            raw: payload[start..end].to_vec(),
-        });
+            shape,
+            byte_len,
+        }
     }
-    Ok(tensors)
+}
+
+/// A `.safetensors` file whose header is parsed and whose tensors are read one at a time.
+pub struct SafetensorsReader {
+    file: File,
+    path: PathBuf,
+    /// Tensors in name order.
+    pub tensors: Vec<TensorInfo>,
+    /// File position of each tensor's data, parallel to `tensors`.
+    offsets: Vec<u64>,
+}
+
+impl SafetensorsReader {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let fail = |e: std::io::Error| format!("Failed to read {}: {e}", path.display());
+        let mut file = File::open(path).map_err(fail)?;
+        let file_len = file.metadata().map_err(fail)?.len();
+        if file_len < 8 {
+            return Err("Invalid safetensors file: shorter than 8-byte header length".into());
+        }
+        let mut len_bytes = [0u8; 8];
+        file.read_exact(&mut len_bytes).map_err(fail)?;
+        let header_len = u64::from_le_bytes(len_bytes);
+        let header_end = 8u64
+            .checked_add(header_len)
+            .ok_or_else(|| "Safetensors header length overflow".to_string())?;
+        if header_end > file_len {
+            return Err("Invalid safetensors file: truncated header".into());
+        }
+
+        let mut header = vec![0u8; header_len as usize];
+        file.read_exact(&mut header).map_err(fail)?;
+        let header_str = std::str::from_utf8(&header)
+            .map_err(|e| format!("Invalid UTF-8 safetensors header: {e}"))?;
+        let raw_map: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(header_str).map_err(|e| format!("Malformed JSON header: {e}"))?;
+
+        let payload_len = file_len - header_end;
+        let mut tensors = Vec::new();
+        let mut offsets = Vec::new();
+        for (name, val) in raw_map {
+            if name == "__metadata__" {
+                continue;
+            }
+            let entry: TensorHeaderEntry = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid tensor entry '{name}': {e}"))?;
+            let dtype = match entry.dtype.as_str() {
+                "F64" => DType::F64,
+                "F32" => DType::F32,
+                "F16" => DType::F16,
+                "BF16" => DType::BF16,
+                "I64" => DType::I64,
+                "I32" => DType::I32,
+                "I16" => DType::I16,
+                "I8" => DType::I8,
+                "U64" => DType::U64,
+                "U32" => DType::U32,
+                "U16" => DType::U16,
+                "U8" => DType::U8,
+                "BOOL" => DType::BOOL,
+                other => return Err(format!("Unsupported dtype '{other}' on tensor '{name}'")),
+            };
+            let [start, end] = entry.data_offsets;
+            if end < start || end as u64 > payload_len {
+                return Err(format!("Out-of-bounds offsets for tensor '{name}'"));
+            }
+            offsets.push(header_end + start as u64);
+            tensors.push(TensorInfo::new(name, dtype, entry.shape, end - start));
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            tensors,
+            offsets,
+        })
+    }
+
+    /// Read the data of `tensors[index]`.
+    pub fn read(&mut self, index: usize) -> Result<TensorData, String> {
+        let info = &self.tensors[index];
+        let mut raw = vec![0u8; info.byte_len];
+        self.file
+            .seek(SeekFrom::Start(self.offsets[index]))
+            .and_then(|_| self.file.read_exact(&mut raw))
+            .map_err(|e| format!("Failed to read {}: {e}", self.path.display()))?;
+        Ok(TensorData {
+            name: info.name.clone(),
+            dtype: info.dtype.clone(),
+            shape: info.shape.clone(),
+            raw,
+        })
+    }
+}
+
+/// Parse a whole `.safetensors` file from disk.
+pub fn read_safetensors(path: &Path) -> Result<Vec<TensorData>, String> {
+    let mut reader = SafetensorsReader::open(path)?;
+    (0..reader.tensors.len()).map(|i| reader.read(i)).collect()
+}
+
+/// Writes a `.safetensors` file one tensor at a time.
+///
+/// The header goes first, so every tensor is declared up front; the data then
+/// has to arrive in the same order.
+pub struct SafetensorsWriter {
+    out: BufWriter<File>,
+    path: PathBuf,
+    size: u64,
+    written: u64,
+}
+
+impl SafetensorsWriter {
+    pub fn create(
+        path: &Path,
+        tensors: &[TensorInfo],
+        metadata: Option<BTreeMap<String, String>>,
+    ) -> Result<Self, String> {
+        let mut header_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        if let Some(meta) = metadata {
+            header_map.insert(
+                "__metadata__".to_string(),
+                serde_json::to_value(meta).map_err(|e| e.to_string())?,
+            );
+        }
+
+        let mut end = 0;
+        for t in tensors {
+            let start = end;
+            end += t.byte_len;
+            let entry = TensorHeaderEntry {
+                dtype: t.dtype.as_str().to_string(),
+                shape: t.shape.clone(),
+                data_offsets: [start, end],
+            };
+            header_map.insert(
+                t.name.clone(),
+                serde_json::to_value(entry).map_err(|e| e.to_string())?,
+            );
+        }
+
+        let mut header_bytes = serde_json::to_vec(&header_map).map_err(|e| e.to_string())?;
+        // Align header end to 8 bytes per safetensors spec
+        let pad = (8 - (header_bytes.len() % 8)) % 8;
+        header_bytes.extend(std::iter::repeat(b' ').take(pad));
+
+        let fail = |e: std::io::Error| format!("Failed to write {}: {e}", path.display());
+        let mut out = BufWriter::new(File::create(path).map_err(fail)?);
+        out.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .and_then(|_| out.write_all(&header_bytes))
+            .map_err(fail)?;
+        let header_size = 8 + header_bytes.len() as u64;
+        Ok(Self {
+            out,
+            path: path.to_path_buf(),
+            size: header_size + end as u64,
+            written: header_size,
+        })
+    }
+
+    /// Append the data of the next declared tensor.
+    pub fn push(&mut self, raw: &[u8]) -> Result<(), String> {
+        self.written += raw.len() as u64;
+        self.out
+            .write_all(raw)
+            .map_err(|e| format!("Failed to write {}: {e}", self.path.display()))
+    }
+
+    /// Flush the file and return its size in bytes.
+    pub fn finish(mut self) -> Result<u64, String> {
+        self.out
+            .flush()
+            .map_err(|e| format!("Failed to write {}: {e}", self.path.display()))?;
+        if self.written != self.size {
+            return Err(format!(
+                "Failed to write {}: {} bytes written, {} declared",
+                self.path.display(),
+                self.written,
+                self.size
+            ));
+        }
+        Ok(self.size)
+    }
 }
 
 /// Write tensors into a valid `.safetensors` file and return byte size on disk.
@@ -207,40 +353,13 @@ pub fn write_safetensors(
     tensors: &[TensorData],
     metadata: Option<BTreeMap<String, String>>,
 ) -> Result<u64, String> {
-    let mut header_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    if let Some(meta) = metadata {
-        header_map.insert(
-            "__metadata__".to_string(),
-            serde_json::to_value(meta).map_err(|e| e.to_string())?,
-        );
-    }
-
-    let mut data_buf = Vec::new();
+    let infos: Vec<TensorInfo> = tensors
+        .iter()
+        .map(|t| TensorInfo::new(&t.name, t.dtype.clone(), t.shape.clone(), t.raw.len()))
+        .collect();
+    let mut writer = SafetensorsWriter::create(path, &infos, metadata)?;
     for t in tensors {
-        let start = data_buf.len();
-        data_buf.extend_from_slice(&t.raw);
-        let end = data_buf.len();
-        let entry = TensorHeaderEntry {
-            dtype: t.dtype.as_str().to_string(),
-            shape: t.shape.clone(),
-            data_offsets: [start, end],
-        };
-        header_map.insert(
-            t.name.clone(),
-            serde_json::to_value(entry).map_err(|e| e.to_string())?,
-        );
+        writer.push(&t.raw)?;
     }
-
-    let mut header_bytes = serde_json::to_vec(&header_map).map_err(|e| e.to_string())?;
-    // Align header end to 8 bytes per safetensors spec
-    let pad = (8 - (header_bytes.len() % 8)) % 8;
-    header_bytes.extend(std::iter::repeat(b' ').take(pad));
-
-    let mut out = Vec::with_capacity(8 + header_bytes.len() + data_buf.len());
-    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(&header_bytes);
-    out.extend_from_slice(&data_buf);
-
-    fs::write(path, &out).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    Ok(out.len() as u64)
+    writer.finish()
 }
