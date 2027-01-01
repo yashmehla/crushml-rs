@@ -102,8 +102,14 @@ enum Commands {
         /// Checkpoint to compare against the baseline.
         candidate: PathBuf,
         /// Emit machine-readable JSON to stdout.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["csv", "markdown"])]
         json: bool,
+        /// Emit the diff as CSV.
+        #[arg(long, conflicts_with_all = ["json", "markdown"])]
+        csv: bool,
+        /// Emit the diff as a Markdown table.
+        #[arg(long, conflicts_with_all = ["json", "csv"])]
+        markdown: bool,
     },
     /// Benchmark FP16, INT8, and INT4 encode/decode throughput (MB/s and median latency).
     Bench {
@@ -128,6 +134,27 @@ enum Commands {
         #[arg(long)]
         no_browser: bool,
     },
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn markdown_escape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    for ch in field.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn validate_max_drop(max_drop: f64) -> Result<(), String> {
@@ -440,6 +467,8 @@ fn main() {
             baseline,
             candidate,
             json,
+            csv,
+            markdown,
         } => {
             let rows = diff_checkpoints(&baseline, &candidate).unwrap_or_else(|e| {
                 eprintln!("Error: {e}");
@@ -447,6 +476,49 @@ fn main() {
             });
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+            } else if csv {
+                println!("status,dtype,delta_bytes,cosine_sim,max_abs_diff,tensor,reason");
+                for row in &rows {
+                    let dtype = format!(
+                        "{} -> {}",
+                        row.baseline_dtype.unwrap_or("-"),
+                        row.candidate_dtype.unwrap_or("-")
+                    );
+                    let cosine = row.cosine_similarity.map(|v| format!("{v:.6}"));
+                    let max_diff = row.max_abs_diff.map(|v| format!("{v:.5e}"));
+                    println!(
+                        "{},{},{},{},{},{},{}",
+                        csv_escape(row.status),
+                        csv_escape(&dtype),
+                        row.size_delta_bytes,
+                        cosine.as_deref().unwrap_or(""),
+                        max_diff.as_deref().unwrap_or(""),
+                        csv_escape(&row.name),
+                        csv_escape(row.reason.unwrap_or("")),
+                    );
+                }
+            } else if markdown {
+                println!("| Status | DType | Delta (bytes) | CosineSim | MaxAbsDiff | Tensor |");
+                println!("|---|---|---:|---:|---:|---|");
+                for row in &rows {
+                    let dtype = format!(
+                        "{} -> {}",
+                        row.baseline_dtype.unwrap_or("-"),
+                        row.candidate_dtype.unwrap_or("-")
+                    );
+                    let cosine = row.cosine_similarity.map(|v| format!("{v:.6}"));
+                    let max_diff = row.max_abs_diff.map(|v| format!("{v:.5e}"));
+                    let note = row.reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                    println!(
+                        "| {} | {} | {:+} | {} | {} | {} |",
+                        markdown_escape(row.status),
+                        markdown_escape(&dtype),
+                        row.size_delta_bytes,
+                        cosine.as_deref().unwrap_or("N/A"),
+                        max_diff.as_deref().unwrap_or("N/A"),
+                        markdown_escape(&format!("{}{note}", row.name)),
+                    );
+                }
             } else {
                 println!(
                     "{:<20} {:<12} {:>12} {:>10} {:>12}  Tensor",
@@ -573,7 +645,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_max_drop;
+    use super::{csv_escape, markdown_escape, validate_max_drop};
 
     #[test]
     fn max_drop_accepts_values_in_range() {
@@ -587,5 +659,19 @@ mod tests {
         assert!(validate_max_drop(-0.1).is_err());
         assert!(validate_max_drop(1.1).is_err());
         assert!(validate_max_drop(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn csv_escape_quotes_only_when_needed() {
+        assert_eq!(csv_escape("plain"), "plain");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_escape("a\nb"), "\"a\nb\"");
+    }
+
+    #[test]
+    fn markdown_escape_handles_pipes_and_newlines() {
+        assert_eq!(markdown_escape("a|b"), "a\\|b");
+        assert_eq!(markdown_escape("a\nb"), "a b");
     }
 }

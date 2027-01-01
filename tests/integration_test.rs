@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::engine::{run_crush, run_crush_mmap, CrushConfig, CrushResult};
@@ -16,13 +17,19 @@ use crushml::safetensors::{
 
 struct TempDir(PathBuf);
 
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        // Parallel tests can start within the same timer tick, so the
+        // timestamp alone is not a unique directory name.
+        let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{counter}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -576,23 +583,28 @@ fn test_cli_missing_input_exits_nonzero() {
 }
 
 fn run_diff(baseline: &[TensorData], candidate: &[TensorData], json: bool) -> Output {
-    let dir = TempDir::new("crushml_diff");
-    let a = dir.path().join("baseline.safetensors");
-    let b = dir.path().join("candidate.safetensors");
-    write_safetensors(&a, baseline, None).unwrap();
-    write_safetensors(&b, candidate, None).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crushml"));
-    cmd.arg("diff").arg(a).arg(b);
-    if json {
-        cmd.arg("--json");
-    }
-    let output = cmd.output().unwrap();
+    run_diff_args(baseline, candidate, if json { &["--json"] } else { &[] })
+}
+
+fn run_diff_args(baseline: &[TensorData], candidate: &[TensorData], extra: &[&str]) -> Output {
+    let output = run_diff_args_raw(baseline, candidate, extra);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+fn run_diff_args_raw(baseline: &[TensorData], candidate: &[TensorData], extra: &[&str]) -> Output {
+    let dir = TempDir::new("crushml_diff");
+    let a = dir.path().join("baseline.safetensors");
+    let b = dir.path().join("candidate.safetensors");
+    write_safetensors(&a, baseline, None).unwrap();
+    write_safetensors(&b, candidate, None).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crushml"));
+    cmd.arg("diff").arg(a).arg(b).args(extra);
+    cmd.output().unwrap()
 }
 
 #[test]
@@ -632,6 +644,60 @@ fn test_diff_reports_name_union_dtype_and_metrics() {
     assert_eq!(weight["size_delta_bytes"], -4);
     assert!((weight["cosine_similarity"].as_f64().unwrap() - 0.6).abs() < 1e-12);
     assert_eq!(weight["max_abs_diff"], 4.0);
+}
+
+#[test]
+fn test_diff_csv_and_markdown_output() {
+    let baseline = [TensorData::from_f32("weight", vec![2], &[1.0, 0.0])];
+    let candidate = [
+        TensorData::from_f32("a,\"b\"", vec![1], &[5.0]),
+        TensorData {
+            name: "weight".into(),
+            dtype: DType::F16,
+            shape: vec![2],
+            raw: quantize_fp16_bytes(&[3.0, 4.0]),
+        },
+    ];
+
+    let csv_output = run_diff_args(&baseline, &candidate, &["--csv"]);
+    let csv = String::from_utf8(csv_output.stdout).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next(),
+        Some("status,dtype,delta_bytes,cosine_sim,max_abs_diff,tensor,reason")
+    );
+    assert!(csv.contains("\"a,\"\"b\"\"\""), "csv output:\n{csv}");
+    assert!(
+        csv.contains("matched,F32 -> F16,-4,0.600000,4.00000e0,weight,"),
+        "csv output:\n{csv}"
+    );
+
+    let md_output = run_diff_args(&baseline, &candidate, &["--markdown"]);
+    let markdown = String::from_utf8(md_output.stdout).unwrap();
+    let mut lines = markdown.lines();
+    assert_eq!(
+        lines.next(),
+        Some("| Status | DType | Delta (bytes) | CosineSim | MaxAbsDiff | Tensor |")
+    );
+    assert_eq!(lines.next(), Some("|---|---|---:|---:|---:|---|"));
+    assert!(
+        markdown.contains("| matched | F32 -> F16 | -4 | 0.600000 | 4.00000e0 | weight |"),
+        "markdown output:\n{markdown}"
+    );
+}
+
+#[test]
+fn test_diff_format_flags_are_mutually_exclusive() {
+    let baseline = [TensorData::from_f32("weight", vec![1], &[1.0])];
+    let candidate = [TensorData::from_f32("weight", vec![1], &[2.0])];
+    for extra in [
+        &["--csv", "--json"][..],
+        &["--csv", "--markdown"][..],
+        &["--markdown", "--json"][..],
+    ] {
+        let output = run_diff_args_raw(&baseline, &candidate, extra);
+        assert!(!output.status.success(), "expected failure for {extra:?}");
+    }
 }
 
 #[test]
