@@ -118,6 +118,13 @@ status or a reason. A zero norm leaves only cosine similarity undefined.
 
 ## Library Usage
 
+Two runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
+
+```bash
+cargo run --example demo_sweep             # demo sweep; writes artifacts under .crushml/
+cargo run --example safetensors_roundtrip  # write a .safetensors file, read it back, compare
+```
+
 ```rust
 use crushml::{run_crush, CrushConfig};
 
