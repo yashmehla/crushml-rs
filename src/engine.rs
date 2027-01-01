@@ -423,9 +423,10 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     fs::create_dir_all(&run_dir).map_err(|e| format!("Cannot create output dir: {e}"))?;
     let run_dir = normalize_path(&run_dir);
 
-    let (source_label, mut source) = if config.demo {
+    let (source_label, baseline_model_path, mut source) = if config.demo {
         (
             "demo_mlp_safetensors (64-256-128-8)".to_string(),
+            None,
             TensorSource::Memory(generate_demo_tensors(config.seed)),
         )
     } else {
@@ -433,8 +434,10 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             .model_path
             .as_ref()
             .ok_or_else(|| "Provide a .safetensors path or pass --demo".to_string())?;
+        let normalized = normalize_path(p);
         (
-            normalize_path(p).display().to_string(),
+            normalized.display().to_string(),
+            Some(normalized),
             TensorSource::File(SafetensorsReader::open(p)?),
         )
     };
@@ -459,15 +462,33 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
             .sum::<usize>();
 
     // Each output's header is written first, so its tensors are declared here.
-    let paths: Vec<PathBuf> = VARIANTS.iter().map(|v| run_dir.join(v.2)).collect();
-    let mut writers = Vec::with_capacity(VARIANTS.len());
+    // When `!config.demo`, reuse the original input file as the `fp32_baseline`
+    // artifact instead of writing a duplicate `model_fp32.safetensors`.
+    let paths: Vec<PathBuf> = VARIANTS
+        .iter()
+        .enumerate()
+        .map(|(variant, v)| {
+            if variant == FP32 {
+                baseline_model_path
+                    .clone()
+                    .unwrap_or_else(|| run_dir.join(v.2))
+            } else {
+                run_dir.join(v.2)
+            }
+        })
+        .collect();
+    let mut writers: Vec<Option<SafetensorsWriter>> = Vec::with_capacity(VARIANTS.len());
     for (variant, path) in paths.iter().enumerate() {
+        if variant == FP32 && baseline_model_path.is_some() {
+            writers.push(None);
+            continue;
+        }
         let mut declared: Vec<TensorInfo> = floats
             .iter()
             .flat_map(|&i| declare_outputs(variant, &infos[i]))
             .collect();
         declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
-        writers.push(SafetensorsWriter::create(path, &declared, None)?);
+        writers.push(Some(SafetensorsWriter::create(path, &declared, None)?));
     }
 
     // Optional demo forward-pass probe if tensors form an MLP
@@ -498,28 +519,36 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         let shape = &input.shape;
         let name = &input.name;
 
-        // FP32
-        let fp32 = TensorData::from_f32(name, shape.clone(), &values);
-        writers[FP32].push(&fp32.raw)?;
+        // FP32 (only written to disk in demo mode)
+        if let Some(writer) = writers[FP32].as_mut() {
+            let fp32 = TensorData::from_f32(name, shape.clone(), &values);
+            writer.push(&fp32.raw)?;
+        }
 
         // FP16
         let fp16 = quantize_fp16_bytes(&values);
-        writers[FP16].push(&fp16)?;
+        if let Some(writer) = writers[FP16].as_mut() {
+            writer.push(&fp16)?;
+        }
 
         // INT8 (per-tensor & per-channel)
         let mut int8 = Vec::with_capacity(2);
         for (variant, per_channel) in [(INT8_TENSOR, false), (INT8_CHANNEL, true)] {
             let q = quantize_int8_symmetric(&values, shape, per_channel);
             let raw: Vec<u8> = q.data.iter().map(|&v| v as u8).collect();
-            writers[variant].push(&raw)?;
-            writers[variant].push(&TensorData::from_f32("", vec![], &q.scales).raw)?;
+            if let Some(writer) = writers[variant].as_mut() {
+                writer.push(&raw)?;
+                writer.push(&TensorData::from_f32("", vec![], &q.scales).raw)?;
+            }
             int8.push((dequantize_int8(&q, shape), raw));
         }
 
         // Packed INT4 (2 weights per byte)
         let q4 = quantize_int4_packed(&values, INT4_BLOCK_SIZE);
-        writers[INT4].push(&q4.packed)?;
-        writers[INT4].push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;
+        if let Some(writer) = writers[INT4].as_mut() {
+            writer.push(&q4.packed)?;
+            writer.push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;
+        }
 
         let (int8_channel, int8_channel_raw) = int8.pop().expect("two INT8 variants");
         let (int8_tensor, int8_tensor_raw) = int8.pop().expect("two INT8 variants");
@@ -540,12 +569,7 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
         });
         if !has_mlp_eval {
             add_latency(&mut latency[FP32], || {
-                let s: f32 = fp32
-                    .raw
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .sum();
-                std::hint::black_box(s);
+                std::hint::black_box(values.iter().copied().sum::<f32>());
             });
             for (variant, raw) in [
                 (INT8_TENSOR, &int8_tensor_raw),
@@ -590,23 +614,27 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     // Non-float tensors are copied unchanged into every output.
     for &index in &passthrough {
         let tensor = source.read(index)?;
-        for writer in &mut writers {
+        for writer in writers.iter_mut().flatten() {
             writer.push(&tensor.raw)?;
         }
     }
     let sizes = writers
         .into_iter()
-        .map(SafetensorsWriter::finish)
+        .enumerate()
+        .map(|(variant, writer)| match writer {
+            Some(w) => w.finish(),
+            None => fs::metadata(&paths[variant]).map(|m| m.len()).map_err(|e| {
+                format!(
+                    "Cannot read baseline size for {}: {e}",
+                    paths[variant].display()
+                )
+            }),
+        })
         .collect::<Result<Vec<u64>, String>>()?;
 
     let fp32_path = paths[FP32].clone();
     let fp32_bytes = sizes[FP32];
-    // Baseline FP32 safetensors (or original file size when non-demo)
-    let baseline_kb = if let Some(p) = &config.model_path {
-        round2(fs::metadata(p).map(|m| m.len()).unwrap_or(fp32_bytes) as f64 / 1024.0)
-    } else {
-        round2(fp32_bytes as f64 / 1024.0)
-    };
+    let baseline_kb = round2(fp32_bytes as f64 / 1024.0);
 
     let base_preds: Vec<usize> = activations[FP32].iter().map(|l| argmax(l)).collect();
     let mut variants = Vec::new();
