@@ -636,3 +636,67 @@ fn test_run_crush_normalizes_relative_dot_paths_in_results_json() {
         );
     }
 }
+
+#[test]
+fn test_non_demo_references_original_model_without_rewriting_fp32() {
+    let dir = TempDir::new("crushml_no_fp32_rewrite");
+    let model_path = dir.path().join("custom_model.safetensors");
+
+    let values: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.13).sin() * 0.5).collect();
+    let weights = TensorData::from_f32("fc.weight", vec![16, 64], &values);
+    let bias = TensorData::from_f32("fc.bias", vec![16], &values[..16]);
+    write_safetensors(&model_path, &[weights, bias], None).unwrap();
+
+    let original_bytes = fs::metadata(&model_path).unwrap().len();
+    let expected_kb = ((original_bytes as f64 / 1024.0) * 100.0).round() / 100.0;
+    let expected_model_path = fs::canonicalize(&model_path).unwrap();
+
+    let out_dir = dir.path().join("out");
+    let res = run_crush(&CrushConfig {
+        model_path: Some(model_path),
+        output_dir: out_dir,
+        demo: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert!(
+        !Path::new(&res.output_dir)
+            .join("model_fp32.safetensors")
+            .exists(),
+        "non-demo sweep must not write model_fp32.safetensors"
+    );
+
+    let fp32 = res
+        .variants
+        .iter()
+        .find(|v| v.variant == "fp32_baseline")
+        .expect("fp32_baseline variant missing");
+
+    assert_eq!(
+        fs::canonicalize(&fp32.artifact).unwrap(),
+        expected_model_path
+    );
+    assert!((fp32.size_kb - expected_kb).abs() < 1e-6);
+    assert!((res.baseline_size_kb - expected_kb).abs() < 1e-6);
+    assert!((fp32.size_reduction_pct - 0.0).abs() < 1e-6);
+    assert!((fp32.cosine_sim - 1.0).abs() < 1e-6);
+    assert!(fp32.max_abs_diff.abs() < 1e-6);
+
+    for v in res.variants.iter().filter(|v| v.variant != "fp32_baseline") {
+        assert!(
+            Path::new(&v.artifact).is_file(),
+            "missing quantized artifact for {}",
+            v.variant
+        );
+        let expected_saved =
+            ((1.0 - (v.size_kb / res.baseline_size_kb.max(1e-6))) * 100.0 * 100.0).round() / 100.0;
+        assert!(
+            (v.size_reduction_pct - expected_saved).abs() < 1e-6,
+            "unexpected size_reduction_pct for {}: {} vs {}",
+            v.variant,
+            v.size_reduction_pct,
+            expected_saved
+        );
+    }
+}
