@@ -546,6 +546,47 @@ fn run_reports_metrics_that_match_the_written_models() {
 }
 
 #[test]
+fn onnx_keep_patterns_select_only_eligible_weights() {
+    let dir = temp_dir("mixed");
+    let input = dir.join("model.onnx");
+    fs::write(&input, sample()).unwrap();
+    for (pattern, matched) in [(" PACK ,half,bias", true), ("missing", false)] {
+        let mut cfg = config(&input, &dir.join("out"));
+        cfg.keep_fp16 = vec![pattern.into()];
+        cfg.skip_1d = true;
+        let result = run_crush(&cfg).unwrap();
+        if matched {
+            assert_eq!(result.fp16_kept_tensors, ["packed", "half"]);
+        } else {
+            assert!(result.fp16_kept_tensors.is_empty());
+        }
+        let mut checked = 0;
+        for variant in result
+            .variants
+            .iter()
+            .filter(|v| v.variant.starts_with("int8_"))
+        {
+            let bytes = fs::read(&variant.artifact).unwrap();
+            let weights = read_weights(&bytes).unwrap();
+            assert_eq!(weights["bias"], [1e-12, 2.0, 3.0]);
+            assert_close(&weights["packed"], &W, 1.0 / 127.0);
+            let tensors = read_initializers(&bytes).unwrap();
+            let stored = |prefix: &str, dtype| {
+                tensors
+                    .iter()
+                    .any(|t| t.name.starts_with(prefix) && t.data_type == dtype)
+            };
+            assert!(stored("w__", INT8));
+            assert!(stored("packed__", if matched { FLOAT16 } else { INT8 }));
+            assert!(stored("half", if matched { FLOAT16 } else { INT8 }));
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn run_rejects_options_that_do_not_apply() {
     let dir = temp_dir("options");
     let input = dir.join("model.onnx");
@@ -554,9 +595,7 @@ fn run_rejects_options_that_do_not_apply() {
     cfg.int4_clip_search = true;
     assert!(run_crush(&cfg).is_err());
     cfg.int4_clip_search = false;
-    cfg.keep_fp16 = vec!["head".into()];
-    assert!(run_crush(&cfg).is_err());
-    cfg.keep_fp16.clear();
+
     assert!(crushml::engine::run_gguf_export(&cfg).is_err());
     // SAFETY: `.onnx` input is rejected before anything is mapped.
     assert!(unsafe { crushml::run_crush_mmap(&cfg) }.is_err());

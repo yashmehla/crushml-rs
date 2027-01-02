@@ -297,12 +297,14 @@ cargo run --features hf -- run hf://org/repo
 
 ```bash
 crushml run model.onnx
+crushml run model.onnx --keep-fp16 embed,lm_head --skip-1d
 ```
 
 Writes `model_fp16.onnx`, `model_int8_tensor.onnx` and `model_int8_channel.onnx` next to `results.json` and `report.md`, using a pure-Rust protobuf reader and writer.
 
 - `FP16` stores the weights as `FLOAT16` and casts them back with `Cast` (opset 9+).
 - `INT8` is weight-only QDQ: `INT8` weights read through `DequantizeLinear` (opset 10+ per tensor, 13+ per channel, along axis 0). Activations are not quantized, so no `QuantizeLinear` nodes are added.
+- `--keep-fp16` matches local weight names by case insensitive substring, including in subgraphs. In INT8 variants, matches follow the FP16 rules. ONNX already skips vectors and scalars, so `--skip-1d` is optional.
 - Only finite `FLOAT`/`FLOAT16` tensors of rank 2 or higher are rewritten, in initializers and in the `value` of `Constant` nodes. Biases, scalars and graph inputs stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
 - The subgraphs of `If`, `Loop` and `Scan` are included, up to 32 graphs deep. A weight in one is reported as `<output>:<attribute>:<name>`, for example `y:then_branch:w`, because two branches can use the same name. Sparse tensors and the bodies of model-local functions are left alone.
 - A variant the model cannot support is skipped with a warning. Models before IR version 4, and models with external data files, are not supported.
