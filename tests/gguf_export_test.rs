@@ -124,3 +124,29 @@ fn cli_gguf_export_outputs_fidelity_in_json_and_text() {
     assert!(stdout.contains("max_abs_diff "));
     let _ = fs::remove_dir_all(&text_dir);
 }
+
+#[test]
+fn deserializes_legacy_gguf_export_json_without_fidelity_fields() {
+    use crushml::engine::GgufExportResult;
+
+    let legacy_json = r#"{
+        "source_model": "demo_mlp_safetensors (64-256-128-8)",
+        "tensor_count": 6,
+        "output_dir": "/tmp/run-legacy-gguf",
+        "artifacts": [
+            {
+                "quantization": "Q4_0",
+                "path": "/tmp/run-legacy-gguf/model_q4_0.gguf",
+                "size_bytes": 12345
+            }
+        ]
+    }"#;
+
+    let parsed: GgufExportResult =
+        serde_json::from_str(legacy_json).expect("legacy GGUF export JSON deserializes");
+    assert_eq!(parsed.artifacts.len(), 1);
+    assert_eq!(parsed.artifacts[0].quantization, "Q4_0");
+    assert_eq!(parsed.artifacts[0].size_bytes, 12345);
+    assert_eq!(parsed.artifacts[0].cosine_similarity, 0.0);
+    assert_eq!(parsed.artifacts[0].max_abs_diff, 0.0);
+}

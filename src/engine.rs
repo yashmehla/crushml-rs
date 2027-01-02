@@ -994,7 +994,9 @@ pub struct GgufArtifact {
     pub quantization: String,
     pub path: String,
     pub size_bytes: u64,
+    #[serde(default)]
     pub cosine_similarity: f64,
+    #[serde(default)]
     pub max_abs_diff: f64,
 }
 
