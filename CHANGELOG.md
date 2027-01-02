@@ -9,6 +9,9 @@
 - `crushml::eval::attribute_layer_drift` and `BertEmbeddingModel::layer_drift` (`--features eval`) show which encoder layer, or the embeddings or pooler, has the largest weight error.
 - `results.json` and `--json` record the SHA-256 digest of every variant that `crushml run` writes, in `sha256`.
 
+### Changed
+- Models, `infer.*`, `results.json` and `report.md` are written under a temporary name and moved into place once they are complete, so an interrupted or failed run leaves no truncated artifact. Existing files are still never overwritten.
+
 ## [0.1.1] - 2026-12-30
 
 ### Fixed & Improved
