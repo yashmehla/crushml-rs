@@ -661,6 +661,12 @@ pub struct QueryChangeReport {
     pub query_index: usize,
     pub query: String,
     pub recall_at_k: f64,
+    /// Reciprocal rank of the FP32 top document (mean across queries in the variant report).
+    #[serde(default)]
+    pub mrr_at_k: f64,
+    /// Rank-graded NDCG relative to FP32 top-k (mean across queries in the variant report).
+    #[serde(default)]
+    pub ndcg_at_k: f64,
     pub mean_rank_displacement: f64,
     pub fp32_top_k: Vec<RankedDoc>,
     pub variant_top_k: Vec<RankedDoc>,
@@ -671,6 +677,12 @@ pub struct QueryChangeReport {
 pub struct VariantRetrievalReport {
     pub variant: EvalVariant,
     pub recall_at_k: f64,
+    /// Reciprocal rank of the FP32 top document (mean across queries in the variant report).
+    #[serde(default)]
+    pub mrr_at_k: f64,
+    /// Rank-graded NDCG relative to FP32 top-k (mean across queries in the variant report).
+    #[serde(default)]
+    pub ndcg_at_k: f64,
     pub mean_rank_displacement: f64,
     pub worst_queries: Vec<QueryChangeReport>,
 }
@@ -758,8 +770,47 @@ pub fn rank_corpus_for_query(query: &[f32], corpus: &[Vec<f32>]) -> Vec<RankedDo
     ranked
 }
 
+/// Score the FP32 top document's reciprocal rank and rank-graded NDCG.
+/// Both slices are already truncated to k and contain unique corpus indices.
+/// For NDCG, FP32 rank r (1-based) has linear gain k_eff - r + 1, where
+/// k_eff is the FP32 slice length; documents outside it have zero gain.
+/// DCG discounts each gain by log2(variant_rank + 1), and ideal DCG uses FP32 order.
+/// Empty reference or candidate rankings receive zero for both metrics.
+fn ranking_metrics(fp32_top_k: &[RankedDoc], variant_top_k: &[RankedDoc]) -> (f64, f64) {
+    let Some(top_doc) = fp32_top_k.first() else {
+        return (0.0, 0.0);
+    };
+    let reciprocal_rank = variant_top_k
+        .iter()
+        .position(|doc| doc.corpus_index == top_doc.corpus_index)
+        .map_or(0.0, |rank| 1.0 / (rank + 1) as f64);
+
+    let gains: HashMap<usize, f64> = fp32_top_k
+        .iter()
+        .enumerate()
+        .map(|(rank, doc)| (doc.corpus_index, (fp32_top_k.len() - rank) as f64))
+        .collect();
+    let discounted_gain = |rank: usize, gain: f64| gain / (rank as f64 + 2.0).log2();
+    let ideal_dcg: f64 = fp32_top_k
+        .iter()
+        .enumerate()
+        .map(|(rank, doc)| discounted_gain(rank, gains[&doc.corpus_index]))
+        .sum();
+    let dcg: f64 = variant_top_k
+        .iter()
+        .enumerate()
+        .map(|(rank, doc)| {
+            discounted_gain(rank, gains.get(&doc.corpus_index).copied().unwrap_or(0.0))
+        })
+        .sum();
+    // The reference is nonempty, so ideal_dcg is positive. Clamp only numerical
+    // roundoff; valid rankings are unique and the FP32 order maximizes DCG.
+    (reciprocal_rank, (dcg / ideal_dcg).clamp(0.0, 1.0))
+}
+
 /// Compare full corpus rankings of a candidate variant against FP32 baseline rankings
-/// and produce `recall@k`, mean rank displacement, and the worst-5 changed queries.
+/// and produce `recall@k`, `MRR@k`, `NDCG@k`, mean rank displacement, and the
+/// worst-5 changed queries (ordered by recall and displacement as before).
 pub fn evaluate_variant_retrieval(
     variant: EvalVariant,
     queries: &[String],
@@ -770,6 +821,8 @@ pub fn evaluate_variant_retrieval(
     let query_count = queries.len();
     let mut query_reports = Vec::with_capacity(query_count);
     let mut total_recall = 0.0_f64;
+    let mut total_mrr = 0.0_f64;
+    let mut total_ndcg = 0.0_f64;
     let mut total_displacement = 0.0_f64;
 
     for (q_idx, query_text) in queries.iter().enumerate() {
@@ -787,6 +840,7 @@ pub fn evaluate_variant_retrieval(
             .filter(|doc| var_top_set.contains(&doc.corpus_index))
             .count();
         let query_recall = if k == 0 { 0.0 } else { hits as f64 / k as f64 };
+        let (query_mrr, query_ndcg) = ranking_metrics(&fp32_top_k, &var_top_k);
 
         let mut var_rank_by_doc = vec![var_full.len(); var_full.len()];
         for (rank, doc) in var_full.iter().enumerate() {
@@ -808,12 +862,16 @@ pub fn evaluate_variant_retrieval(
         let mean_rank_displacement = if k == 0 { 0.0 } else { disp_sum / k as f64 };
 
         total_recall += query_recall;
+        total_mrr += query_mrr;
+        total_ndcg += query_ndcg;
         total_displacement += mean_rank_displacement;
 
         query_reports.push(QueryChangeReport {
             query_index: q_idx,
             query: query_text.clone(),
             recall_at_k: query_recall,
+            mrr_at_k: query_mrr,
+            ndcg_at_k: query_ndcg,
             mean_rank_displacement,
             fp32_top_k,
             variant_top_k: var_top_k,
@@ -845,6 +903,16 @@ pub fn evaluate_variant_retrieval(
     VariantRetrievalReport {
         variant,
         recall_at_k,
+        mrr_at_k: if query_count == 0 {
+            0.0
+        } else {
+            total_mrr / query_count as f64
+        },
+        ndcg_at_k: if query_count == 0 {
+            0.0
+        } else {
+            total_ndcg / query_count as f64
+        },
         mean_rank_displacement,
         worst_queries: query_reports,
     }
@@ -959,6 +1027,137 @@ mod tests {
     use crate::safetensors::write_safetensors;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn ranked(indices: &[usize]) -> Vec<RankedDoc> {
+        indices
+            .iter()
+            .enumerate()
+            .map(|(rank, &corpus_index)| RankedDoc {
+                corpus_index,
+                score: 1.0 / (rank + 1) as f64,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rank_metrics_reward_fp32_order_and_respect_cutoff() {
+        let reference = ranked(&[0, 1, 2, 3, 4, 5]);
+        let query = [String::from("query")];
+        let evaluate = |candidate: Vec<RankedDoc>| {
+            evaluate_variant_retrieval(
+                EvalVariant::Fp16,
+                &query,
+                std::slice::from_ref(&reference),
+                &[candidate],
+                3,
+            )
+        };
+        // Reference gains: 3, 2, 1. Ideal DCG = 3 + 2/log2(3) + 1/2.
+        let ideal = 3.0 + 2.0 / 3.0_f64.log2() + 0.5;
+        let self_report = evaluate(reference.clone());
+        assert_eq!(self_report.recall_at_k, 1.0);
+        assert_eq!(self_report.mrr_at_k, 1.0);
+        assert_eq!(self_report.ndcg_at_k, 1.0);
+
+        let reversed = evaluate(ranked(&[2, 1, 0, 3, 4, 5]));
+        let reversed_ndcg = (1.0 + 2.0 / 3.0_f64.log2() + 1.5) / ideal;
+        assert_eq!(reversed.recall_at_k, 1.0);
+        assert!((reversed.mrr_at_k - 1.0 / 3.0).abs() < 1e-12);
+        assert!((reversed.ndcg_at_k - reversed_ndcg).abs() < 1e-12);
+        assert!((reversed.ndcg_at_k - 0.7899980042460358).abs() < 1e-12);
+        assert!(reversed.ndcg_at_k < 1.0);
+        assert_eq!(reversed.worst_queries[0].mrr_at_k, reversed.mrr_at_k);
+        assert_eq!(reversed.worst_queries[0].ndcg_at_k, reversed.ndcg_at_k);
+
+        let partial = evaluate(ranked(&[4, 0, 1, 2, 3, 5]));
+        let partial_ndcg = (3.0 / 3.0_f64.log2() + 1.0) / ideal;
+        assert!((partial.recall_at_k - 2.0 / 3.0).abs() < 1e-12);
+        assert_eq!(partial.mrr_at_k, 0.5);
+        assert!((partial.ndcg_at_k - partial_ndcg).abs() < 1e-12);
+
+        // The reference's best document is ranked fourth: outside k, MRR is zero.
+        let disjoint = evaluate(ranked(&[3, 4, 5, 0, 1, 2]));
+        assert_eq!(disjoint.recall_at_k, 0.0);
+        assert_eq!(disjoint.mrr_at_k, 0.0);
+        assert_eq!(disjoint.ndcg_at_k, 0.0);
+    }
+
+    #[test]
+    fn rank_metrics_average_all_queries_before_worst_query_truncation() {
+        let queries = (0..7).map(|i| format!("query {i}")).collect::<Vec<_>>();
+        let reference = vec![ranked(&[0, 1, 2]); 7];
+        let mut variant = reference.clone();
+        variant[6] = ranked(&[2, 1, 0]);
+        let report =
+            evaluate_variant_retrieval(EvalVariant::Int8Tensor, &queries, &reference, &variant, 3);
+        assert_eq!(report.worst_queries.len(), WORST_QUERIES_LIMIT);
+        assert_eq!(report.worst_queries[0].query_index, 6);
+        assert_eq!(report.recall_at_k, 1.0);
+        assert!((report.mrr_at_k - (6.0 + 1.0 / 3.0) / 7.0).abs() < 1e-12);
+        assert!((report.ndcg_at_k - (6.0 + 0.7899980042460358) / 7.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rank_metrics_handle_empty_cutoff_single_document_and_tied_scores() {
+        let empty = ranked(&[]);
+        let one = ranked(&[0]);
+        assert_eq!(ranking_metrics(&empty, &empty), (0.0, 0.0));
+        assert_eq!(ranking_metrics(&one, &empty), (0.0, 0.0));
+        assert_eq!(ranking_metrics(&empty, &one), (0.0, 0.0));
+        assert_eq!(ranking_metrics(&one, &one), (1.0, 1.0));
+        assert_eq!(ranking_metrics(&one, &ranked(&[1])), (0.0, 0.0));
+        let reference = rank_corpus_for_query(&[1.0, 0.0], &[vec![1.0, 0.0], vec![1.0, 0.0]]);
+        assert_eq!(
+            reference
+                .iter()
+                .map(|doc| doc.corpus_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(ranking_metrics(&reference, &reference), (1.0, 1.0));
+        let queries = [String::from("query")];
+        let zero = evaluate_variant_retrieval(
+            EvalVariant::Fp32,
+            &queries,
+            std::slice::from_ref(&reference),
+            std::slice::from_ref(&reference),
+            0,
+        );
+        assert_eq!(
+            (zero.recall_at_k, zero.mrr_at_k, zero.ndcg_at_k),
+            (0.0, 0.0, 0.0)
+        );
+        let no_queries = evaluate_variant_retrieval(EvalVariant::Fp32, &[], &[], &[], 3);
+        assert_eq!(
+            (
+                no_queries.recall_at_k,
+                no_queries.mrr_at_k,
+                no_queries.ndcg_at_k
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(no_queries.worst_queries.is_empty());
+    }
+
+    #[test]
+    fn rank_metrics_legacy_json_defaults_to_zero() {
+        let report: VariantRetrievalReport = serde_json::from_value(serde_json::json!({
+            "variant": "fp16",
+            "recall_at_k": 0.5,
+            "mean_rank_displacement": 1.0,
+            "worst_queries": [{
+                "query_index": 0, "query": "legacy", "recall_at_k": 0.5,
+                "mean_rank_displacement": 1.0, "fp32_top_k": [], "variant_top_k": []
+            }]
+        }))
+        .unwrap();
+        assert_eq!(report.recall_at_k, 0.5);
+        assert_eq!(report.mrr_at_k, 0.0);
+        assert_eq!(report.ndcg_at_k, 0.0);
+        assert_eq!(report.worst_queries[0].recall_at_k, 0.5);
+        assert_eq!(report.worst_queries[0].mrr_at_k, 0.0);
+        assert_eq!(report.worst_queries[0].ndcg_at_k, 0.0);
+    }
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 

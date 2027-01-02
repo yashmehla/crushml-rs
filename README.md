@@ -514,7 +514,15 @@ cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <Q
 | `--min-recall <0.0..=1.0>` | none | Fail with exit code `1` if any evaluated variant falls below this `recall@k` threshold (`k = min(10, corpus.len())`). |
 | `--pooling <mean\|cls>` | `mean` | Token pooling strategy (masked mean pooling or CLS token pooling). |
 | `--batch-size <N>` | all texts | Maximum texts per forward pass, at least 1. Corpus and queries are batched separately in their original order. |
-| `--json` | off | Emit structured JSON including `evaluation_mode: "dequantized_f32_weights"`, per-variant `recall@k`, mean rank displacement, and the 5 most-changed queries. |
+| `--json` | off | Emit structured JSON including `evaluation_mode: "dequantized_f32_weights"`, per-variant `recall@k`, `mrr_at_k`, `ndcg_at_k`, mean rank displacement, and the 5 most-changed queries. |
+
+**Retrieval ranking metrics.** All three metrics compare the candidate's top-`k` against the FP32 reference (`k = min(10, corpus.len())`); scores are averaged across all queries, and the reported worst queries also include their individual scores.
+
+- `recall@k` measures set overlap, regardless of rank order.
+- `MRR@k` is the mean reciprocal rank of the FP32 first-ranked document: `1 / rank` if the candidate retrieves it within top-`k`, otherwise `0`.
+- `NDCG@k` measures order using linear gains derived from FP32 rank. The reference's rank `r` (1-based) has gain `k - r + 1`; documents outside FP32 top-`k` have gain zero. DCG sums `gain / log2(candidate_rank + 1)`; NDCG divides that by the ideal DCG in FP32 order. These are surrogate relevance grades, not human relevance judgments.
+
+The deterministic ranking tie-break remains ascending corpus index for equal cosine scores. Identical nonempty rankings give all three metrics `1.0`; reversing distinct ranks lowers MRR and NDCG even if recall stays `1.0`. A disjoint top-`k` gives zero for all three. The recall threshold and worst-query ordering are unchanged. Older JSON reports without the new fields deserialize with `0.0` defaults (not a measured score).
 
 Running `crushml eval` on a binary built without `--features eval` exits with code `1` and prints instructions to rebuild with `--features eval`.
 
