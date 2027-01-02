@@ -608,24 +608,240 @@ fn test_cli_missing_input_exits_nonzero() {
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
-fn run_diff(baseline: &[TensorData], candidate: &[TensorData], json: bool) -> Output {
+fn run_diff_args(baseline: &[TensorData], candidate: &[TensorData], args: &[&str]) -> Output {
     let dir = TempDir::new("crushml_diff");
     let a = dir.path().join("baseline.safetensors");
     let b = dir.path().join("candidate.safetensors");
     write_safetensors(&a, baseline, None).unwrap();
     write_safetensors(&b, candidate, None).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crushml"));
-    cmd.arg("diff").arg(a).arg(b);
-    if json {
-        cmd.arg("--json");
-    }
-    let output = cmd.output().unwrap();
+    Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("diff")
+        .arg(a)
+        .arg(b)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run_diff(baseline: &[TensorData], candidate: &[TensorData], json: bool) -> Output {
+    let args: &[&str] = if json { &["--json"] } else { &[] };
+    let output = run_diff_args(baseline, candidate, args);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+#[test]
+fn test_diff_thresholds_preserve_output_and_enforce_inclusive_limits() {
+    let baseline = [
+        TensorData::from_f32("drifted", vec![2], &[1.0, 0.0]),
+        TensorData::from_f32("unchanged", vec![1], &[1.0]),
+    ];
+    let candidate = [
+        TensorData::from_f32("drifted", vec![2], &[0.0, 1.0]),
+        baseline[1].clone(),
+    ];
+
+    for format in [vec![], vec!["--json"]] {
+        let plain = run_diff_args(&baseline, &candidate, &format);
+        assert!(plain.status.success());
+        assert!(plain.stderr.is_empty());
+        let with = |limits: &[&str]| {
+            let mut args = format.clone();
+            args.extend_from_slice(limits);
+            run_diff_args(&baseline, &candidate, &args)
+        };
+        let pass = with(&["--min-cosine", "0", "--max-abs", "1", "--strict"]);
+        assert!(pass.status.success(), "{:?}", pass.stderr);
+        assert_eq!(pass.stdout, plain.stdout);
+        assert!(pass.stderr.is_empty());
+
+        for (limits, expected) in [
+            (vec!["--min-cosine", "0.1"], vec!["--min-cosine"]),
+            (vec!["--max-abs", "0.9"], vec!["--max-abs"]),
+            (
+                vec!["--min-cosine", "0.1", "--max-abs", "0.9"],
+                vec!["--min-cosine", "--max-abs"],
+            ),
+        ] {
+            let fail = with(&limits);
+            assert_eq!(fail.status.code(), Some(1));
+            assert_eq!(fail.stdout, plain.stdout);
+            let stderr = String::from_utf8_lossy(&fail.stderr);
+            assert!(stderr.contains("drifted"), "{stderr}");
+            assert!(!stderr.contains("unchanged"), "{stderr}");
+            for flag in expected {
+                assert!(stderr.contains(flag), "{stderr}");
+            }
+        }
+    }
+
+    let baseline = [TensorData::from_f32("opposite", vec![1], &[1.0])];
+    let candidate = [TensorData::from_f32("opposite", vec![1], &[-1.0])];
+    let pass = run_diff_args(
+        &baseline,
+        &candidate,
+        &["--min-cosine", "-1", "--max-abs", "2"],
+    );
+    assert!(pass.status.success(), "{:?}", pass.stderr);
+    let fail = run_diff_args(&baseline, &candidate, &["--min-cosine", "-0.9"]);
+    assert_eq!(fail.status.code(), Some(1));
+}
+
+#[test]
+fn test_diff_strict_rejects_missing_and_shape_mismatched_tensors() {
+    let baseline = [
+        TensorData::from_f32("removed", vec![1], &[1.0]),
+        TensorData::from_f32("reshaped", vec![1, 2], &[1.0, 2.0]),
+        TensorData::from_f32("weight", vec![1], &[1.0]),
+    ];
+    let candidate = [
+        TensorData::from_f32("added", vec![1], &[1.0]),
+        TensorData::from_f32("reshaped", vec![2], &[1.0, 2.0]),
+        baseline[2].clone(),
+    ];
+    let plain = run_diff_args(&baseline, &candidate, &["--json"]);
+    let pass = run_diff_args(
+        &baseline,
+        &candidate,
+        &["--json", "--min-cosine", "1", "--max-abs", "0"],
+    );
+    assert!(pass.status.success(), "{:?}", pass.stderr);
+    assert_eq!(pass.stdout, plain.stdout);
+    assert!(pass.stderr.is_empty());
+
+    let fail = run_diff_args(&baseline, &candidate, &["--json", "--strict"]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert_eq!(fail.stdout, plain.stdout);
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    for message in [
+        "--strict",
+        "added",
+        "missing_in_baseline",
+        "removed",
+        "missing_in_candidate",
+        "reshaped",
+        "shape mismatch",
+    ] {
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert!(!stderr.contains("weight"), "{stderr}");
+}
+
+#[test]
+fn test_diff_thresholds_reject_unavailable_requested_metrics() {
+    let zero = [TensorData::from_f32("zero", vec![1], &[0.0])];
+    let pass = run_diff_args(&zero, &zero, &["--json", "--max-abs", "0"]);
+    assert!(pass.status.success(), "{:?}", pass.stderr);
+    let fail = run_diff_args(&zero, &zero, &["--json", "--min-cosine", "0"]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert_eq!(fail.stdout, pass.stdout);
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(
+        stderr.contains("zero norm") && stderr.contains("--min-cosine"),
+        "{stderr}"
+    );
+
+    let tensors = [
+        TensorData::from_f32("nan", vec![1], &[f32::NAN]),
+        TensorData::from_f32("empty", vec![0], &[]),
+        TensorData {
+            name: "ids".into(),
+            dtype: DType::I64,
+            shape: vec![1],
+            raw: 1_i64.to_le_bytes().to_vec(),
+        },
+    ];
+    let mut candidate = tensors.clone();
+    candidate[2] = TensorData::from_f32("ids", vec![1], &[1.0]);
+    let plain = run_diff_args(&tensors, &candidate, &["--json"]);
+    assert!(plain.status.success());
+    let fail = run_diff_args(&tensors, &candidate, &["--json", "--max-abs", "1"]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert_eq!(fail.stdout, plain.stdout);
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    for reason in [
+        "non-finite values",
+        "empty tensor",
+        "unsupported baseline dtype",
+        "--max-abs",
+    ] {
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+}
+
+#[test]
+fn test_diff_thresholds_for_non_float_metrics() {
+    let ids = |value: i64| TensorData {
+        name: "ids".into(),
+        dtype: DType::I64,
+        shape: vec![1],
+        raw: value.to_le_bytes().to_vec(),
+    };
+    let baseline = [ids(7)];
+    let candidate = [ids(9)];
+    let plain = run_diff_args(&baseline, &candidate, &["--json"]);
+    assert!(plain.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(rows[0]["exact_match"], false);
+    assert_eq!(rows[0]["max_abs_diff"], 2.0);
+    assert!(rows[0]["cosine_similarity"].is_null());
+    let pass = run_diff_args(&baseline, &candidate, &["--json", "--max-abs", "2"]);
+    assert!(pass.status.success(), "{:?}", pass.stderr);
+    assert_eq!(pass.stdout, plain.stdout);
+    let fail = run_diff_args(&baseline, &candidate, &["--json", "--max-abs", "1"]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert_eq!(fail.stdout, plain.stdout);
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("exceeds --max-abs"));
+
+    let fail = run_diff_args(&baseline, &candidate, &["--json", "--min-cosine", "-1"]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert_eq!(fail.stdout, plain.stdout);
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("cannot evaluate --min-cosine"));
+
+    // BOOL supports exact_match but neither numeric threshold metric.
+    let flag = [TensorData {
+        name: "flag".into(),
+        dtype: DType::BOOL,
+        shape: vec![1],
+        raw: vec![1],
+    }];
+    let plain = run_diff_args(&flag, &flag, &["--json"]);
+    assert!(plain.status.success());
+    let fail = run_diff_args(&flag, &flag, &["--json", "--max-abs", "0"]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert_eq!(fail.stdout, plain.stdout);
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("cannot evaluate --max-abs"));
+}
+
+#[test]
+fn test_diff_thresholds_reject_invalid_limits_before_reading_checkpoints() {
+    for (flag, values) in [
+        (
+            "--min-cosine",
+            &["NaN", "inf", "-inf", "1.1", "-1.1", "oops"][..],
+        ),
+        ("--max-abs", &["NaN", "inf", "-inf", "-0.1", "oops"][..]),
+    ] {
+        for value in values {
+            let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+                .args(["diff", "missing-a.safetensors", "missing-b.safetensors"])
+                .arg(format!("{flag}={value}"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{flag}={value}");
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(flag) && stderr.contains("finite"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("Baseline:"), "{stderr}");
+        }
+    }
 }
 
 #[test]
