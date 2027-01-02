@@ -178,7 +178,7 @@ crushml run model.safetensors --min-sqnr 30
 | `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR] [--overwrite]` | Regenerate loaders for a saved run. Existing files are replaced only with `--overwrite`. |
-| `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints tensor by tensor. |
+| `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints or two `.onnx` models tensor by tensor. |
 | `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |
@@ -305,6 +305,18 @@ Writes `model_fp16.onnx`, `model_int8_tensor.onnx` and `model_int8_channel.onnx`
 - Only finite `FLOAT`/`FLOAT16` initializers of rank 2 or higher are rewritten. Biases, scalars, graph inputs, `Constant` nodes and subgraph initializers stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
 - A variant the model cannot support is skipped with a warning. Models before IR version 4, and models with external data files, are not supported.
 - The metrics compare the rewritten weights with the originals, decoded from each written file. Accuracy is not measured, and the INT4, `--mmap` and GGUF options do not apply.
+
+Compare two `.onnx` models with the same options as for `.safetensors` files:
+
+```bash
+crushml diff model.onnx .crushml/run-1735550000/model_int8_channel.onnx --min-cosine 0.99
+```
+
+- Tensors are matched by the name the operators use. A quantized weight is one row with its decoded values, so `w` is compared with `w` and not with `w__quantized`. Its dtype is the stored one (`F16` or `I8`), and its size includes scale and zero point.
+- This follows `Cast`, and `INT8` `DequantizeLinear` with zero point 0 along axis 0 or per tensor. Weights quantized in another way are compared as they are stored.
+- Types without numeric support, such as `STRING`, are only checked for equal data.
+- `Constant` nodes, sparse initializers and subgraphs are not compared, and neither are the operators.
+- An `.onnx` model cannot be compared with a `.safetensors` checkpoint.
 
 ## Regenerate loaders from a saved run
 

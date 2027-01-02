@@ -15,13 +15,14 @@
 //! rank 2 or higher that is not also a graph input. Biases, scalars and other
 //! constants keep their exact values.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use half::f16;
 
 use crate::quantize::{dequantize_fp16_bytes, quantize_fp16_bytes, quantize_int8_symmetric};
+use crate::safetensors::{DType, TensorData};
 
 /// `TensorProto.DataType` of a 32-bit float tensor.
 pub const FLOAT: i32 = 1;
@@ -55,6 +56,28 @@ pub struct Initializer {
     pub values: Option<Vec<f32>>,
     /// Whether [`quantize_model`] may rewrite this tensor.
     pub quantizable: bool,
+}
+
+/// A tensor as the model's operators see it, see [`read_tensors`].
+#[derive(Debug, Clone)]
+pub struct ModelTensor {
+    pub name: String,
+    /// Type of the stored data, for example `I8` for a weight read through
+    /// `DequantizeLinear`.
+    pub stored_type: &'static str,
+    /// Stored data size. For a quantized weight this includes scale and zero point.
+    pub stored_bytes: usize,
+    pub dims: Vec<usize>,
+    pub data: ModelTensorData,
+}
+
+/// Contents of a [`ModelTensor`].
+#[derive(Debug, Clone)]
+pub enum ModelTensorData {
+    /// Stored values, or the decoded `F32` values of a quantized weight.
+    Values(TensorData),
+    /// Encoded data of a type without numeric support, such as `STRING` or `INT4`.
+    Opaque(Vec<u8>),
 }
 
 // ---------------------------------------------------------------- wire format
@@ -306,6 +329,65 @@ impl Tensor<'_> {
         Ok(values)
     }
 
+    /// Little-endian values, or `None` if [`DType`] has no such type.
+    fn to_tensor_data(&self) -> Result<Option<TensorData>, String> {
+        // The typed field that holds the values if there is no raw_data.
+        let (dtype, field) = match self.data_type {
+            FLOAT => (DType::F32, 4),
+            2 => (DType::U8, 5),
+            INT8 => (DType::I8, 5),
+            4 => (DType::U16, 5),
+            5 => (DType::I16, 5),
+            6 => (DType::I32, 5),
+            7 => (DType::I64, 7),
+            9 => (DType::BOOL, 5),
+            FLOAT16 => (DType::F16, 5),
+            11 => (DType::F64, 10),
+            12 => (DType::U32, 11),
+            13 => (DType::U64, 11),
+            16 => (DType::BF16, 5),
+            17 => (DType::F8E4M3, 5),
+            19 => (DType::F8E5M2, 5),
+            _ => return Ok(None),
+        };
+        let width = dtype.size_bytes();
+        let mut raw = Vec::new();
+        if let Some(data) = self.raw_data {
+            raw.extend_from_slice(data);
+        } else {
+            let mut ints = Vec::new();
+            for f in self.fields.iter().filter(|f| f.number == field) {
+                match (field, f.value) {
+                    // float_data and double_data are already little-endian.
+                    (4, Value::Fixed32(b)) => raw.extend_from_slice(&b),
+                    (4 | 10, Value::Bytes(b)) => raw.extend_from_slice(b),
+                    (4 | 10, _) => return Err(malformed("tensor data")),
+                    _ => push_varints(f, &mut ints)?,
+                }
+            }
+            for v in ints {
+                raw.extend_from_slice(&v.to_le_bytes()[..width]);
+            }
+        }
+        self.fixed_raw(&raw, width)?;
+        Ok(Some(TensorData {
+            name: self.name.to_string(),
+            dtype,
+            shape: self.dims.clone(),
+            raw,
+        }))
+    }
+
+    /// The encoded data, without name, type, shape and documentation.
+    fn encoded_data(&self) -> Vec<u8> {
+        self.fields
+            .iter()
+            .filter(|f| !matches!(f.number, 1 | 2 | 8 | 12 | 14 | 16))
+            .flat_map(|f| f.raw)
+            .copied()
+            .collect()
+    }
+
     fn int8s(&self) -> Result<Vec<i8>, String> {
         let raw = self.raw_data.ok_or_else(|| self.wrong_size())?;
         self.fixed_raw(raw, 1)?;
@@ -435,18 +517,38 @@ pub fn read_initializers(model: &[u8]) -> Result<Vec<Initializer>, String> {
         .collect()
 }
 
-/// The float weights a model computes with, by name: `FLOAT`/`FLOAT16` initializers,
-/// plus initializers read through `Cast` or an `INT8` `DequantizeLinear` with a
-/// scalar scale or `axis = 0`. This covers everything [`quantize_model`] writes.
-pub fn read_weights(model: &[u8]) -> Result<BTreeMap<String, Vec<f32>>, String> {
-    let model_len = model.len();
-    let model = parse_model(model)?;
-    let tensors = initializer_tensors(&model.graph)?;
-    let by_name: BTreeMap<&str, &Tensor> = tensors.iter().map(|t| (t.name, t)).collect();
+/// A float tensor computed from initializers only.
+struct Decoded<'a> {
+    values: Vec<f32>,
+    dims: Vec<usize>,
+    /// The initializers it is stored in, data first.
+    sources: Vec<&'a str>,
+}
+
+struct DecodedGraph<'a> {
+    tensors: BTreeMap<&'a str, Decoded<'a>>,
+    /// How often a name is read by the nodes that were decoded.
+    reads: HashMap<&'a str, usize>,
+}
+
+/// Collect the float initializers and follow them through `Cast` to a float type
+/// and `INT8` `DequantizeLinear`.
+fn decode_graph<'a>(
+    model_len: usize,
+    graph: &[Field<'a>],
+    initializers: &[Tensor<'a>],
+) -> Result<DecodedGraph<'a>, String> {
+    let by_name: BTreeMap<&str, &Tensor> = initializers.iter().map(|t| (t.name, t)).collect();
     let mut out = BTreeMap::new();
-    for t in &tensors {
+    let mut reads = HashMap::new();
+    for t in initializers {
         if matches!(t.data_type, FLOAT | FLOAT16) {
-            out.insert(t.name.to_string(), t.floats()?);
+            let decoded = Decoded {
+                values: t.floats()?,
+                dims: t.dims.clone(),
+                sources: vec![t.name],
+            };
+            out.insert(t.name, decoded);
         }
     }
 
@@ -460,7 +562,7 @@ pub fn read_weights(model: &[u8]) -> Result<BTreeMap<String, Vec<f32>>, String> 
     };
 
     // Outputs of a DequantizeLinear, which may feed the Cast after it.
-    for f in model.graph.iter().filter(|f| f.number == 1) {
+    for f in graph.iter().filter(|f| f.number == 1) {
         let (mut inputs, mut output, mut op) = (Vec::new(), "", "");
         let (mut axis, mut to) = (1, 0);
         for n in parse(f.bytes()?)? {
@@ -489,16 +591,24 @@ pub fn read_weights(model: &[u8]) -> Result<BTreeMap<String, Vec<f32>>, String> 
         let Some(&first) = inputs.first() else {
             continue;
         };
-        if op == "Cast" {
-            if let Some(values) = out.get(first) {
-                spend(values.len())?;
-                let mut values = values.clone();
-                if to == FLOAT16 as u64 {
-                    for v in &mut values {
-                        *v = f16::from_f32(*v).to_f32();
-                    }
+        let decoded = if op == "Cast" {
+            let Some(source) = out.get(first) else {
+                continue;
+            };
+            if to != FLOAT as u64 && to != FLOAT16 as u64 {
+                continue;
+            }
+            spend(source.values.len())?;
+            let mut values = source.values.clone();
+            if to == FLOAT16 as u64 {
+                for v in &mut values {
+                    *v = f16::from_f32(*v).to_f32();
                 }
-                out.insert(output.to_string(), values);
+            }
+            Decoded {
+                values,
+                dims: source.dims.clone(),
+                sources: source.sources.clone(),
             }
         } else if op == "DequantizeLinear" {
             let (Some(q), Some(scale)) = (
@@ -532,9 +642,145 @@ pub fn read_weights(model: &[u8]) -> Result<BTreeMap<String, Vec<f32>>, String> 
                 .enumerate()
                 .map(|(i, &v)| f32::from(v) * scales[i / per_slice.max(1)])
                 .collect();
-            out.insert(output.to_string(), values);
+            Decoded {
+                values,
+                dims: q.dims.clone(),
+                sources: inputs
+                    .iter()
+                    .copied()
+                    .filter(|n| by_name.contains_key(n))
+                    .collect(),
+            }
+        } else {
+            continue;
+        };
+        out.insert(output, decoded);
+        for input in inputs {
+            *reads.entry(input).or_insert(0) += 1;
         }
     }
+    Ok(DecodedGraph {
+        tensors: out,
+        reads,
+    })
+}
+
+/// The float weights a model computes with, by name: `FLOAT`/`FLOAT16` initializers,
+/// plus initializers read through `Cast` or an `INT8` `DequantizeLinear` with a
+/// scalar scale or `axis = 0`. This covers everything [`quantize_model`] writes.
+pub fn read_weights(model: &[u8]) -> Result<BTreeMap<String, Vec<f32>>, String> {
+    let model_len = model.len();
+    let model = parse_model(model)?;
+    let tensors = initializer_tensors(&model.graph)?;
+    let decoded = decode_graph(model_len, &model.graph, &tensors)?;
+    Ok(decoded
+        .tensors
+        .into_iter()
+        .map(|(name, t)| (name.to_string(), t.values))
+        .collect())
+}
+
+/// Name of a `TensorProto.DataType`, as in `.safetensors` files where both have it.
+fn type_name(data_type: i32) -> &'static str {
+    match data_type {
+        FLOAT => "F32",
+        2 => "U8",
+        INT8 => "I8",
+        4 => "U16",
+        5 => "I16",
+        6 => "I32",
+        7 => "I64",
+        8 => "STRING",
+        9 => "BOOL",
+        FLOAT16 => "F16",
+        11 => "F64",
+        12 => "U32",
+        13 => "U64",
+        14 => "C64",
+        15 => "C128",
+        16 => "BF16",
+        17 => "F8_E4M3",
+        18 => "F8_E4M3FNUZ",
+        19 => "F8_E5M2",
+        20 => "F8_E5M2FNUZ",
+        21 => "U4",
+        22 => "I4",
+        23 => "F4_E2M1",
+        _ => "UNKNOWN",
+    }
+}
+
+/// List the initializers of the main graph under the names the operators use.
+///
+/// A weight stored by [`quantize_model`] appears once, under its original name and
+/// with its decoded values. The initializers behind it are left out, unless another
+/// node reads them as well. Subgraphs, sparse initializers and `Constant` nodes are
+/// not listed.
+pub fn read_tensors(model: &[u8]) -> Result<Vec<ModelTensor>, String> {
+    let model_len = model.len();
+    let model = parse_model(model)?;
+    let initializers = initializer_tensors(&model.graph)?;
+    let DecodedGraph { tensors, reads } = decode_graph(model_len, &model.graph, &initializers)?;
+
+    let mut all_reads: HashMap<&str, usize> = HashMap::new();
+    for f in &model.graph {
+        match f.number {
+            1 => {
+                for n in parse(f.bytes()?)?.iter().filter(|n| n.number == 1) {
+                    *all_reads.entry(n.string()?).or_insert(0) += 1;
+                }
+            }
+            12 => *all_reads.entry(name_of(f.bytes()?, 1)?).or_insert(0) += 1,
+            _ => {}
+        }
+    }
+    let only_decoded = |name: &str| {
+        reads
+            .get(name)
+            .is_some_and(|n| all_reads.get(name) == Some(n))
+    };
+
+    let mut by_name = BTreeMap::new();
+    for t in &initializers {
+        let data = t.to_tensor_data()?;
+        let encoded = if data.is_none() {
+            t.encoded_data()
+        } else {
+            Vec::new()
+        };
+        let stored_bytes = data.as_ref().map_or(encoded.len(), |d| d.raw.len());
+        by_name.insert(
+            t.name,
+            ModelTensor {
+                name: t.name.to_string(),
+                stored_type: type_name(t.data_type),
+                stored_bytes,
+                dims: t.dims.clone(),
+                data: data.map_or(ModelTensorData::Opaque(encoded), ModelTensorData::Values),
+            },
+        );
+    }
+
+    let mut out = Vec::new();
+    for (name, t) in tensors {
+        if only_decoded(name) || by_name.contains_key(name) {
+            continue;
+        }
+        let stored: Vec<&ModelTensor> = t.sources.iter().filter_map(|s| by_name.get(s)).collect();
+        out.push(ModelTensor {
+            name: name.to_string(),
+            stored_type: stored.first().map_or("UNKNOWN", |s| s.stored_type),
+            stored_bytes: stored.iter().map(|s| s.stored_bytes).sum(),
+            data: ModelTensorData::Values(TensorData::from_f32(name, t.dims.clone(), &t.values)),
+            dims: t.dims,
+        });
+    }
+    out.extend(
+        by_name
+            .into_iter()
+            .filter(|(name, _)| !only_decoded(name))
+            .map(|(_, t)| t),
+    );
     Ok(out)
 }
 
