@@ -12,7 +12,7 @@ use crushml::codegen::{
     generate_rust_snippet, generate_ts_bundle_snippet,
 };
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
-use crushml::diff::{diff_checkpoints, TensorDiff};
+use crushml::diff::{diff_checkpoints, DiffSummary, TensorDiff};
 use crushml::engine::{
     format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, parse_keep_fp16,
     quantize_checkpoint, run_crush, run_crush_mmap, run_gguf_export, run_gguf_export_with_types,
@@ -222,6 +222,9 @@ enum Commands {
         /// Hide exact matches with unchanged dtype and size. Checks still run on all tensors.
         #[arg(long)]
         only_changed: bool,
+        /// Show counts and worst finite metrics across all tensors instead of individual rows.
+        #[arg(long)]
+        summary_only: bool,
         /// Fail if any comparable tensor has cosine below this limit (-1 to 1).
         #[arg(long, value_name = "F64", allow_negative_numbers = true, value_parser = parse_min_cosine)]
         min_cosine: Option<f64>,
@@ -1169,6 +1172,7 @@ fn main() {
             candidate,
             json,
             only_changed,
+            summary_only,
             min_cosine,
             max_abs,
             strict,
@@ -1178,14 +1182,27 @@ fn main() {
                 process::exit(1);
             });
             // Filter only the display, since hidden rows can still fail a metric check.
-            let visible = rows.iter().filter(|row| {
-                !(only_changed
-                    && row.status == "matched"
-                    && row.exact_match == Some(true)
-                    && row.dtype_changed == Some(false)
-                    && row.size_delta_bytes == 0)
-            });
-            if json {
+            let visible = rows
+                .iter()
+                .filter(|row| !only_changed || !row.is_identical());
+            if summary_only {
+                let summary = DiffSummary::from_rows(&rows);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+                } else {
+                    println!("Total: {}", summary.total);
+                    println!("Matched: {}", summary.matched);
+                    println!("Identical: {}", summary.identical);
+                    println!("Changed: {}", summary.changed);
+                    println!("Missing in baseline: {}", summary.missing_in_baseline);
+                    println!("Missing in candidate: {}", summary.missing_in_candidate);
+                    println!("Dtype changed: {}", summary.dtype_changed);
+                    let cosine = summary.worst_cosine.map(|v| format!("{v:.6}"));
+                    let max_diff = summary.max_abs_diff.map(|v| format!("{v:.5e}"));
+                    println!("Worst cosine: {}", cosine.as_deref().unwrap_or("N/A"));
+                    println!("Max abs diff: {}", max_diff.as_deref().unwrap_or("N/A"));
+                }
+            } else if json {
                 let output: Vec<_> = visible.collect();
                 println!("{}", serde_json::to_string_pretty(&output).unwrap());
             } else {

@@ -818,6 +818,90 @@ fn diff_only_changed_filters_both_formats_without_changing_rows() {
 }
 
 #[test]
+fn diff_summary_only_identical_zero_reports_undefined_cosine() {
+    let tensors = [TensorData::from_f32("zero_weights", vec![1], &[0.0])];
+    let output = run_diff_args(&tensors, &tensors, &["--summary-only", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        summary,
+        serde_json::json!({
+            "total": 1, "matched": 1, "identical": 1, "changed": 0,
+            "missing_in_baseline": 0, "missing_in_candidate": 0, "dtype_changed": 0,
+            "worst_cosine": null, "max_abs_diff": 0.0
+        })
+    );
+    let text = run_diff_args(&tensors, &tensors, &["--summary-only"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Worst cosine: N/A"));
+    assert!(!text.contains("zero_weights"));
+}
+
+#[test]
+fn diff_summary_only_counts_full_diff_and_preserves_checks() {
+    let weight = |name, value| TensorData::from_f32(name, vec![1], &[value]);
+    let baseline = [
+        weight("unchanged_weight", 1.0),
+        weight("inverted_weight", 2.0),
+        weight("retyped_weight", 1.0),
+        weight("old_weight", 0.0),
+        weight("nonfinite_weight", f32::NAN),
+    ];
+    let candidate = [
+        baseline[0].clone(),
+        weight("inverted_weight", -3.0),
+        TensorData {
+            name: "retyped_weight".into(),
+            dtype: DType::U8,
+            shape: vec![1],
+            raw: vec![1],
+        },
+        weight("new_weight", 0.0),
+        baseline[4].clone(),
+    ];
+
+    let output = run_diff_args(
+        &baseline,
+        &candidate,
+        &["--summary-only", "--json", "--only-changed", "--strict"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("old_weight"));
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        summary,
+        serde_json::json!({
+            "total": 6, "matched": 4, "identical": 1, "changed": 3,
+            "missing_in_baseline": 1, "missing_in_candidate": 1, "dtype_changed": 1,
+            "worst_cosine": -1.0, "max_abs_diff": 5.0
+        })
+    );
+
+    let output = run_diff_args(&baseline, &candidate, &["--summary-only"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for field in [
+        "Total: 6",
+        "Matched: 4",
+        "Identical: 1",
+        "Changed: 3",
+        "Missing in baseline: 1",
+        "Missing in candidate: 1",
+        "Dtype changed: 1",
+        "Worst cosine: -1",
+        "Max abs diff: 5",
+    ] {
+        assert!(text.lines().any(|line| line.starts_with(field)), "{text}");
+    }
+    assert!(!text.contains("_weight"));
+}
+
+#[test]
 fn diff_only_changed_does_not_bypass_metric_checks() {
     let zero = [TensorData::from_f32("zero", vec![1], &[0.0])];
     let output = run_diff_args(

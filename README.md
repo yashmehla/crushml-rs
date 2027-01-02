@@ -193,6 +193,7 @@ crushml run model.safetensors --min-sqnr 30
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
 | run | `--min-sqnr <DB>` | Exit with code 1 if the recommended variant's SQNR is below this many dB (any finite number). N/A passes. Cannot be combined with `--ui` or `--format gguf`. |
 | diff | `--only-changed` | Hide exact matches with the same dtype and size in text or JSON. All rows still participate in threshold checks. |
+| diff | `--summary-only` | Show counts and worst finite metrics instead of tensor rows (text or one JSON object). Counts cover all tensors, even with `--only-changed`; matched tensors not confirmed identical count as changed. Unavailable metrics are `N/A` in text or `null` in JSON. |
 | diff | `--min-cosine <F64>` | Fail the comparison if a comparable tensor has cosine similarity below this limit. |
 | diff | `--max-abs <F64>` | Fail the comparison if a comparable tensor has a greater maximum absolute difference. |
 | diff | `--strict` | Also fail for missing or shape-mismatched tensors. |
