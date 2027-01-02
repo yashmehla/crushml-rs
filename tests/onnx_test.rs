@@ -6,6 +6,7 @@ use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{run_crush, CrushConfig};
 use crushml::onnx::{
     quantize_model, read_initializers, read_tensors, read_weights, Precision, FLOAT, FLOAT16, INT8,
+    MAX_GRAPH_DEPTH,
 };
 use half::f16;
 
@@ -225,6 +226,266 @@ fn hostile_input_is_rejected_without_panicking() {
             }
         }
     }
+}
+
+// --------------------------------------------- Constant nodes and subgraphs
+
+const PRECISIONS: [Precision; 3] = [
+    Precision::Fp16,
+    Precision::Int8Tensor,
+    Precision::Int8Channel,
+];
+
+fn constant(output: &str, tensor: &[u8]) -> Vec<u8> {
+    let value = [bytes(1, b"value"), bytes(5, tensor), uint(20, 4)].concat();
+    [
+        bytes(2, output.as_bytes()),
+        bytes(3, b"kept_name"),
+        bytes(4, b"Constant"),
+        bytes(5, &value),
+        bytes(6, b"kept doc"),
+    ]
+    .concat()
+}
+
+fn graph(nodes: &[Vec<u8>], initializers: &[Vec<u8>], output: &str) -> Vec<u8> {
+    let nodes = nodes.iter().flat_map(|n| bytes(1, n));
+    let initializers = initializers.iter().flat_map(|t| bytes(5, t));
+    let mut out: Vec<u8> = nodes.chain(initializers).collect();
+    out.extend(bytes(12, &value_info(output)));
+    out
+}
+
+fn if_node(output: &str, then_branch: &[u8], else_branch: &[u8]) -> Vec<u8> {
+    let attribute =
+        |key: &[u8], g: &[u8]| bytes(5, &[bytes(1, key), bytes(6, g), uint(20, 5)].concat());
+    [
+        node("If", &["flag"], output, &[]),
+        attribute(b"then_branch", then_branch),
+        attribute(b"else_branch", else_branch),
+    ]
+    .concat()
+}
+
+/// Both branches have a `w`, and the `then` branch has another `If` with a `Constant`.
+fn nested_ifs() -> Vec<u8> {
+    let w = |scale: f32| tensor("w", FLOAT, &[2, 3], raw_f32(&W.map(|v| v * scale)));
+    let inner = graph(&[constant("c", &w(3.0))], &[], "c");
+    let other = graph(&[node("Identity", &["x"], "o", &[])], &[], "o");
+    let then_branch = graph(
+        &[
+            if_node("inner", &inner, &other),
+            node("Add", &["w", "inner"], "t", &[]),
+        ],
+        &[w(1.0)],
+        "t",
+    );
+    let else_branch = graph(&[], &[w(2.0)], "w");
+    model_with(17, &[if_node("y", &then_branch, &else_branch)], &[], &[])
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn constant_weights_are_rewritten_in_place() {
+    let halves: Vec<u8> = W
+        .iter()
+        .flat_map(|&v| f16::from_f32(v).to_le_bytes())
+        .collect();
+    let shape = constant("shape", &tensor("", 7, &[1], bytes(7, &varint(6))));
+    let scalar = constant("scalar", &tensor("", FLOAT, &[], raw_f32(&[0.1])));
+    let nan = constant(
+        "nan",
+        &tensor("", FLOAT, &[1, 2], raw_f32(&[f32::NAN, 1.0])),
+    );
+    let nodes = [
+        node("Relu", &["x"], "before", &[]),
+        constant("w", &tensor("ignored", FLOAT, &[2, 3], raw_f32(&W))),
+        shape.clone(),
+        constant("half", &tensor("", FLOAT16, &[2, 3], bytes(9, &halves))),
+        scalar.clone(),
+        nan.clone(),
+        node("Add", &["w", "half"], "y", &[]),
+    ];
+    let original = model_with(17, &nodes, &[], &[]);
+
+    let listed: Vec<(String, bool)> = read_initializers(&original)
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.name, t.quantizable))
+        .collect();
+    let expected = [("w", true), ("half", true), ("nan", false)];
+    assert_eq!(listed, expected.map(|(n, q)| (n.to_string(), q)));
+
+    for precision in PRECISIONS {
+        let out = quantize_model(&original, precision).unwrap();
+        let weights = read_weights(&out).unwrap();
+        assert_close(&weights["w"], &W, 1.0 / 127.0);
+        assert_close(&weights["half"], &W, 1.0 / 127.0);
+        let mut names: Vec<String> = read_tensors(&out)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["half", "nan", "w"], "{precision:?}");
+
+        // The other nodes are still there, byte for byte and in the same order.
+        let position = |n: &[u8]| {
+            let n = bytes(1, n);
+            out.windows(n.len()).position(|w| w == n).unwrap()
+        };
+        let kept = [&nodes[0], &shape, &scalar, &nan, &nodes[6]].map(|n| position(n));
+        assert!(kept.is_sorted(), "{precision:?}: {kept:?}");
+        // So are the name and the description of the rewritten ones.
+        let count = |text: &[u8]| out.windows(text.len()).filter(|w| *w == text).count();
+        assert_eq!((count(b"kept_name"), count(b"kept doc")), (5, 5));
+    }
+}
+
+#[test]
+fn weights_in_nested_if_branches_are_rewritten() {
+    let original = nested_ifs();
+    let names = [
+        "y:else_branch:w",
+        "y:then_branch:inner:then_branch:c",
+        "y:then_branch:w",
+    ];
+    assert!(read_weights(&original).unwrap().keys().eq(names));
+    for precision in PRECISIONS {
+        let out = quantize_model(&original, precision).unwrap();
+        let weights = read_weights(&out).unwrap();
+        for (name, scale) in names.iter().zip([2.0, 3.0, 1.0]) {
+            assert_close(&weights[*name], &W.map(|v| v * scale), scale / 127.0);
+        }
+        // The branch without weights and the nodes around the weights are unchanged.
+        let other = graph(&[node("Identity", &["x"], "o", &[])], &[], "o");
+        assert!(contains(&out, &bytes(6, &other)));
+        assert!(contains(&out, &node("Add", &["w", "inner"], "t", &[])));
+        assert!(contains(&out, &node("If", &["flag"], "inner", &[])));
+    }
+}
+
+#[test]
+fn added_names_are_new_to_every_graph() {
+    // The branch reads `w__fp16` of the main graph, so its own `w` needs another name.
+    let w = tensor("w", FLOAT, &[2, 3], raw_f32(&W));
+    let branch = graph(&[node("Add", &["w", "w__fp16"], "t", &[])], &[w], "t");
+    let original = model_with(
+        17,
+        &[if_node("y", &branch, &graph(&[], &[], "x"))],
+        &[tensor("w__fp16", FLOAT, &[3], raw_f32(&W[..3]))],
+        &[],
+    );
+    let out = quantize_model(&original, Precision::Fp16).unwrap();
+    assert!(contains(&out, b"w__fp16_1"));
+    let weights = read_weights(&out).unwrap();
+    assert_close(&weights["y:then_branch:w"], &W, 1e-3);
+    assert_eq!(weights["w__fp16"], W[..3]);
+}
+
+#[test]
+fn inputs_of_a_subgraph_are_not_rewritten() {
+    let w = tensor("w", FLOAT, &[2, 3], raw_f32(&W));
+    let mut branch = graph(&[], &[w], "w");
+    branch.extend(bytes(11, &value_info("w")));
+    let original = model_with(17, &[if_node("y", &branch, &branch)], &[], &[]);
+    assert!(read_initializers(&original)
+        .unwrap()
+        .iter()
+        .all(|t| !t.quantizable));
+    assert!(quantize_model(&original, Precision::Fp16).is_err());
+}
+
+#[test]
+fn nesting_is_limited() {
+    // The main graph counts as one level.
+    let nested = |levels: usize| {
+        let w = tensor("w", FLOAT, &[2, 3], raw_f32(&W));
+        let mut g = graph(&[constant("c", &w)], &[], "c");
+        for _ in 2..levels {
+            g = graph(&[if_node("i", &g, &graph(&[], &[], "x"))], &[], "i");
+        }
+        model_with(17, &[if_node("y", &g, &graph(&[], &[], "x"))], &[], &[])
+    };
+    let deepest = quantize_model(&nested(MAX_GRAPH_DEPTH), Precision::Int8Tensor).unwrap();
+    assert_eq!(read_weights(&deepest).unwrap().len(), 1);
+
+    for levels in [MAX_GRAPH_DEPTH + 1, 2000] {
+        let model = nested(levels);
+        for error in [
+            quantize_model(&model, Precision::Int8Tensor).unwrap_err(),
+            read_initializers(&model).unwrap_err(),
+            read_weights(&model).unwrap_err(),
+            read_tensors(&model).unwrap_err(),
+        ] {
+            assert!(error.contains("nested more than 32 levels"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_long_output_name_does_not_multiply() {
+    // 1 MB of names would become 20 GB if each of the small tensors repeated them.
+    let small = constant("s", &tensor("", 7, &[0], bytes(9, &[])));
+    let branch = graph(&vec![small; 20_000], &[], "s");
+    let output = "y".repeat(1 << 20);
+    let many_tensors = model_with(17, &[if_node(&output, &branch, &branch)], &[], &[]);
+    // The same through the name of an attribute with many graphs.
+    let graphs = bytes(11, &[]).repeat(20_000);
+    let list = bytes(5, &[bytes(1, output.as_bytes()), graphs].concat());
+    let many_graphs = model_with(
+        17,
+        &[[node("Custom", &[], "y", &[]), list].concat()],
+        &[],
+        &[],
+    );
+    for model in [many_tensors, many_graphs] {
+        let error = read_tensors(&model).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
+        assert!(read_weights(&model).is_err());
+        assert!(quantize_model(&model, Precision::Fp16).is_err());
+    }
+}
+
+#[test]
+fn damaged_subgraphs_are_rejected_without_panicking() {
+    let original = nested_ifs();
+    let quantized = quantize_model(&original, Precision::Int8Channel).unwrap();
+    for source in [&original, &quantized] {
+        for i in 0..source.len() {
+            for value in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+                let mut mutated = source.clone();
+                mutated[i] = value;
+                let _ = read_tensors(&mutated);
+                if let Ok(out) = quantize_model(&mutated, Precision::Int8Channel) {
+                    read_weights(&out).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn run_and_diff_cover_subgraph_weights() {
+    let dir = temp_dir("subgraphs");
+    let input = dir.join("model.onnx");
+    fs::write(&input, nested_ifs()).unwrap();
+    let result = run_crush(&config(&input, &dir.join("out"))).unwrap();
+    let int8 = result
+        .variants
+        .iter()
+        .find(|v| v.variant == "int8_tensor")
+        .unwrap();
+    assert!(int8.cosine_sim > 0.999 && int8.cosine_sim < 1.0);
+
+    let rows = diff_checkpoints(&input, Path::new(&int8.artifact)).unwrap();
+    assert_eq!(rows.len(), 3);
+    let inner = row(&rows, "y:then_branch:inner:then_branch:c");
+    assert_eq!(inner.candidate_dtype, Some("I8"));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 fn config(input: &Path, out: &Path) -> CrushConfig {

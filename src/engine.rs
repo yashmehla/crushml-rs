@@ -1416,7 +1416,7 @@ fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, Stri
         .filter_map(|t| Some((t.name.as_str(), t.values.as_deref()?)))
         .collect();
     if weights.is_empty() {
-        return Err("The model has no quantizable weight initializers.".into());
+        return Err("The model has no quantizable weights.".into());
     }
 
     let (run_id, run_dir) = create_run_dir(&config.output_dir)?;
