@@ -91,6 +91,10 @@ crushml run ./my-model/
 # Machine-readable JSON output for CI pipelines
 crushml run model.safetensors --json
 
+# Header-only checkpoint summary (fast); optional full health preflight
+crushml inspect model.safetensors
+crushml inspect model.safetensors --strict --json
+
 # Compare checkpoints by tensor name
 crushml diff baseline.safetensors candidate.safetensors
 crushml diff baseline.safetensors candidate.safetensors --json
@@ -104,6 +108,19 @@ crushml info --json
 # Re-open a saved run in the local studio
 crushml ui .crushml/run-1735550000/results.json
 ```
+
+`inspect` is header-only by default. Add `--strict` to scan all floating-point
+payloads (F64, F32, F16, BF16, F8_E4M3, F8_E5M2) in bounded chunks and check
+for empty tensors of any dtype. Both signs of infinity are counted; F8_E4M3
+uses finite-only E4M3FN encoding, where only its two NaN patterns are non-finite.
+F64 values are checked in their native encoding, not narrowed to F32. Integer
+and boolean payloads are not scanned, and scalar tensors are not empty.
+A strict report includes aggregate NaN, Inf and empty-tensor counts plus each
+offending tensor's name and counts, regardless of `--top` or `--sort`.
+With `--json`, the ordinary summary fields are preserved and a `health` object
+(`passed`, `nan_count`, `inf_count`, `empty_tensor_count`, `offending_tensors`)
+is added. The full report is printed before exit code 1 for an unhealthy
+checkpoint. Healthy checkpoints return 0. This works across safetensors shards.
 
 `diff` lists each tensor once in name order. The dtype column goes from baseline to
 candidate. The byte delta is candidate payload size minus baseline payload size,
@@ -191,6 +208,7 @@ crushml run model.safetensors --min-sqnr 30
 | `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR] [--overwrite]` | Regenerate loaders for a saved run. Existing files are replaced only with `--overwrite`. |
+| `crushml inspect <MODEL_PATH> [--strict] [--json]` | Summarize checkpoint headers; optionally scan for non-finite values and empty tensors. |
 | `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints or two `.onnx` models tensor by tensor. |
 | `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
@@ -205,6 +223,7 @@ crushml run model.safetensors --min-sqnr 30
 | run | `--gguf-types <TYPES>` | Select GGUF encodings in output order. Requires `--format gguf`. Defaults to `q4_0,q8_0`. |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
 | run | `--min-sqnr <DB>` | Exit with code 1 if the recommended variant's SQNR is below this many dB (any finite number). N/A passes. Cannot be combined with `--ui` or `--format gguf`. |
+| inspect | `--strict` | Scan all floating-point weights for NaN/Inf and detect empty tensors; print report then exit 1 if unhealthy. |
 | diff | `--only-changed` | Hide exact matches with the same dtype and size in text or JSON. All rows still participate in threshold checks. |
 | diff | `--summary-only` | Show counts and worst finite metrics instead of tensor rows (text or one JSON object). Counts cover all tensors, even with `--only-changed`; matched tensors not confirmed identical count as changed. Unavailable metrics are `N/A` in text or `null` in JSON. |
 | diff | `--min-cosine <F64>` | Fail the comparison if a comparable tensor has cosine similarity below this limit. |
@@ -213,7 +232,7 @@ crushml run model.safetensors --min-sqnr 30
 | run | `--demo` | Benchmark the built-in model. |
 | run | `-j`, `--threads <N>` | Use a dedicated Rayon pool with N workers (N ≥ 1) for the SafeTensors sweep. |
 | run | `--mmap` | Read the input `.safetensors` file or sharded checkpoint via memory mapping (`memmap2`). Cannot be combined with `--demo` or `--format gguf`. |
-| info, run, diff | `--json` | Print machine-readable JSON to standard output. |
+| info, run, inspect, diff | `--json` | Print machine-readable JSON to standard output. |
 | run | `--ui` | Launch the studio after compression. |
 | run | `-q`, `--quiet` | Hide the summary table and studio banner. Errors and requested JSON are preserved. |
 | run | `--no-browser` | With `--ui`, serve the studio without opening a browser. |

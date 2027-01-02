@@ -3718,6 +3718,273 @@ fn test_safetensors_rejects_overlapping_offsets_and_allows_adjacent_empty() {
 }
 
 #[test]
+fn test_cli_inspect_strict_clean_keeps_summary_and_native_finite_values() {
+    let dir = TempDir::new("crushml_inspect_strict_clean");
+    let model = dir.path().join("clean.safetensors");
+    let tensor = |name: &str, dtype, raw: Vec<u8>, shape| TensorData {
+        name: name.into(),
+        dtype,
+        shape,
+        raw,
+    };
+    let tensors = [
+        TensorData::from_f32("scalar", vec![], &[0.0]),
+        tensor(
+            "f64",
+            DType::F64,
+            [f64::MAX, -f64::MAX]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![2],
+        ),
+        tensor(
+            "f16",
+            DType::F16,
+            [0x7bff_u16, 0xfbff, 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![3],
+        ),
+        tensor(
+            "bf16",
+            DType::BF16,
+            [0x7f7f_u16, 0xff7f, 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![3],
+        ),
+        tensor("e4m3", DType::F8E4M3, vec![0x7e, 0xfe, 0x78, 0], vec![4]),
+        tensor("e5m2", DType::F8E5M2, vec![0x7b, 0xfb, 1, 0], vec![4]),
+        // These integer bytes resemble IEEE NaN/Inf but must not be interpreted as floats.
+        tensor(
+            "integer",
+            DType::U32,
+            [0x7fc0_0000_u32, 0x7f80_0000]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![2],
+        ),
+        tensor("boolean", DType::BOOL, vec![1, 0], vec![2]),
+    ];
+    write_safetensors(&model, &tensors, None).unwrap();
+    let run = |strict: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crushml"));
+        cmd.arg("inspect").arg(&model).arg("--json");
+        if strict {
+            cmd.arg("--strict");
+        }
+        cmd.output().unwrap()
+    };
+    let default = run(false);
+    assert!(default.status.success());
+    let default: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert!(default.get("health").is_none());
+    let strict = run(true);
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    assert!(strict.stderr.is_empty());
+    let mut strict: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+    let health = strict.as_object_mut().unwrap().remove("health").unwrap();
+    assert_eq!(strict, default);
+    assert_eq!(
+        health,
+        serde_json::json!({"passed": true, "nan_count": 0, "inf_count": 0, "empty_tensor_count": 0, "offending_tensors": []})
+    );
+}
+
+#[test]
+fn test_cli_inspect_strict_reports_all_dtypes_and_empty_tensors_before_exit() {
+    let dir = TempDir::new("crushml_inspect_strict_dirty");
+    let model = dir.path().join("dirty.safetensors");
+    let tensor = |name: &str, dtype, raw: Vec<u8>, shape| TensorData {
+        name: name.into(),
+        dtype,
+        shape,
+        raw,
+    };
+    // Each encoding is deliberately constructed directly, including NaN signs and
+    // FP8 E4M3's maximum finite values (0x7e/0xfe) and E5M2's true infinities.
+    let tensors = [
+        tensor(
+            "bad_f64",
+            DType::F64,
+            [f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![4],
+        ),
+        tensor(
+            "bad_f32",
+            DType::F32,
+            [0x3f80_0000_u32, 0x7fc0_0000, 0xff80_0001, 0x7f80_0000]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![4],
+        ),
+        tensor(
+            "bad_f16",
+            DType::F16,
+            [0x7bff_u16, 0x7c00, 0xfc00, 0x7e00]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![4],
+        ),
+        tensor(
+            "bad_bf16",
+            DType::BF16,
+            [0x7f7f_u16, 0x7f80, 0xff80, 0x7f81]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![4],
+        ),
+        tensor(
+            "bad_e4m3",
+            DType::F8E4M3,
+            vec![0x7e, 0xfe, 0x7f, 0xff, 0x78],
+            vec![5],
+        ),
+        tensor(
+            "bad_e5m2",
+            DType::F8E5M2,
+            vec![0x7b, 0xfb, 0x7c, 0xfc, 0x7d, 0xff],
+            vec![6],
+        ),
+        TensorData::from_f32("empty_float", vec![2, 0, 3], &[]),
+        tensor("empty_int", DType::I64, vec![], vec![0]),
+        tensor("clean_int", DType::U8, vec![0xff, 0x7f], vec![2]),
+        TensorData::from_f32("clean_scalar", vec![], &[1.0]),
+    ];
+    write_safetensors(&model, &tensors, None).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .arg("inspect")
+            .arg(&model)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let default = run(&["--json"]);
+    assert!(default.status.success());
+    assert!(serde_json::from_slice::<serde_json::Value>(&default.stdout)
+        .unwrap()
+        .get("health")
+        .is_none());
+    let strict = run(&["--strict", "--json", "--top", "0", "--sort", "name"]);
+    assert_eq!(strict.status.code(), Some(1));
+    let report: serde_json::Value =
+        serde_json::from_slice(&strict.stdout).expect("complete JSON on failed check");
+    assert_eq!(report["tensor_count"], 10);
+    assert_eq!(report["top_tensors"], serde_json::json!([]));
+    let health = &report["health"];
+    assert_eq!(health["passed"], false);
+    assert_eq!(health["nan_count"], 9);
+    assert_eq!(health["inf_count"], 9);
+    assert_eq!(health["empty_tensor_count"], 2);
+    let expected = serde_json::json!([
+        {"name":"bad_bf16","dtype":"BF16","nan_count":1,"inf_count":2,"empty":false},
+        {"name":"bad_e4m3","dtype":"F8_E4M3","nan_count":2,"inf_count":0,"empty":false},
+        {"name":"bad_e5m2","dtype":"F8_E5M2","nan_count":2,"inf_count":2,"empty":false},
+        {"name":"bad_f16","dtype":"F16","nan_count":1,"inf_count":2,"empty":false},
+        {"name":"bad_f32","dtype":"F32","nan_count":2,"inf_count":1,"empty":false},
+        {"name":"bad_f64","dtype":"F64","nan_count":1,"inf_count":2,"empty":false},
+        {"name":"empty_float","dtype":"F32","nan_count":0,"inf_count":0,"empty":true},
+        {"name":"empty_int","dtype":"I64","nan_count":0,"inf_count":0,"empty":true}
+    ]);
+    assert_eq!(health["offending_tensors"], expected);
+    let text = run(&["--strict", "--top", "0"]);
+    assert_eq!(text.status.code(), Some(1));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Strict health check: FAIL"));
+    assert!(text.contains("NaN: 9 | Inf: 9 | Empty tensors: 2 | Offending tensors: 8"));
+    assert!(text.contains("bad_e4m3"));
+    assert!(text.contains("empty_int"));
+}
+
+#[test]
+fn test_cli_inspect_strict_fails_for_each_problem_independently() {
+    let dir = TempDir::new("crushml_inspect_strict_individual");
+    for (name, values, shape, nan_count, inf_count, empty_count) in [
+        ("nan", vec![f32::NAN], vec![1], 1, 0, 0),
+        ("inf", vec![f32::NEG_INFINITY], vec![1], 0, 1, 0),
+        ("empty", vec![], vec![0], 0, 0, 1),
+    ] {
+        let model = dir.path().join(format!("{name}.safetensors"));
+        write_safetensors(&model, &[TensorData::from_f32(name, shape, &values)], None).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .arg("inspect")
+            .arg(model)
+            .args(["--strict", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["health"]["passed"], false);
+        assert_eq!(report["health"]["nan_count"], nan_count);
+        assert_eq!(report["health"]["inf_count"], inf_count);
+        assert_eq!(report["health"]["empty_tensor_count"], empty_count);
+    }
+}
+
+#[test]
+fn test_cli_inspect_strict_scans_all_shards_and_chunk_boundaries() {
+    let dir = TempDir::new("crushml_inspect_strict_shards");
+    // F64 with a NaN at the end of a 64 KiB chunk and an infinity after it.
+    let mut values = vec![f64::MAX; 8194];
+    values[8191] = f64::NAN;
+    values[8192] = f64::NEG_INFINITY;
+    let large = TensorData {
+        name: "large".into(),
+        dtype: DType::F64,
+        shape: vec![values.len()],
+        raw: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    };
+    let shards = [
+        (SHARD_1, vec![large]),
+        (
+            SHARD_2,
+            vec![
+                TensorData::from_f32("other", vec![1], &[f32::INFINITY]),
+                TensorData::from_f32("empty", vec![0], &[]),
+            ],
+        ),
+    ];
+    let checkpoint = write_sharded(dir.path(), &shards);
+    for path in [
+        checkpoint.clone(),
+        checkpoint.join("model.safetensors.index.json"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .arg("inspect")
+            .arg(path)
+            .args(["--strict", "--json", "--top", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["tensor_count"], 3);
+        let health = &report["health"];
+        assert_eq!(health["nan_count"], 1);
+        assert_eq!(health["inf_count"], 2);
+        assert_eq!(health["empty_tensor_count"], 1);
+        assert_eq!(health["offending_tensors"].as_array().unwrap().len(), 3);
+        assert_eq!(health["offending_tensors"][1]["name"], "large");
+        assert_eq!(health["offending_tensors"][1]["nan_count"], 1);
+        assert_eq!(health["offending_tensors"][1]["inf_count"], 1);
+    }
+}
+
+#[test]
 fn test_cli_inspect_json_text_and_errors() {
     let dir = TempDir::new("crushml_cli_inspect");
     let model = dir.path().join("model.safetensors");

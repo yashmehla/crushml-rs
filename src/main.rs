@@ -24,7 +24,8 @@ use crushml::quantize::{
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
 use crushml::safetensors::{
-    inspect_safetensors_with_options, CheckpointSummary, InspectSort, DEFAULT_INSPECT_TOP_TENSORS,
+    inspect_safetensors_strict_with_options, inspect_safetensors_with_options, CheckpointHealth,
+    CheckpointSummary, InspectSort, DEFAULT_INSPECT_TOP_TENSORS,
 };
 use crushml::server::{serve_dashboard, serve_dashboard_with_output};
 
@@ -199,7 +200,7 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Summarize tensor shapes, dtypes, parameter counts, and sizes without reading weights.
+    /// Summarize tensor headers; optionally scan weight payloads for health problems.
     Inspect {
         /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json.
         model_path: PathBuf,
@@ -209,6 +210,9 @@ enum Commands {
         /// Maximum number of tensors to display.
         #[arg(long, default_value_t = DEFAULT_INSPECT_TOP_TENSORS, value_name = "N")]
         top: usize,
+        /// Scan all floating-point tensors for NaN/Inf and fail on non-finite values or empty tensors.
+        #[arg(long)]
+        strict: bool,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -369,6 +373,27 @@ fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary, sort: Insp
                 format_bytes_kb(tensor.bytes as f64 / 1024.0),
             );
         }
+    }
+}
+
+fn print_inspect_health(health: &CheckpointHealth) {
+    println!();
+    println!(
+        "Strict health check: {}",
+        if health.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "NaN: {} | Inf: {} | Empty tensors: {} | Offending tensors: {}",
+        health.nan_count,
+        health.inf_count,
+        health.empty_tensor_count,
+        health.offending_tensors.len()
+    );
+    for tensor in &health.offending_tensors {
+        println!(
+            "  {:?} ({}): NaN={}, Inf={}, empty={}",
+            tensor.name, tensor.dtype, tensor.nan_count, tensor.inf_count, tensor.empty
+        );
     }
 }
 
@@ -1166,21 +1191,45 @@ fn main() {
             model_path,
             sort,
             top,
+            strict,
             json,
         } => {
             let sort = InspectSort::from(sort);
-            let summary =
-                inspect_safetensors_with_options(&model_path, sort, top).unwrap_or_else(|e| {
-                    eprintln!("Error: {e}");
+            if strict {
+                let report = inspect_safetensors_strict_with_options(&model_path, sort, top)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    });
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .expect("serialize strict inspect summary")
+                    );
+                } else {
+                    print_inspect_text(&model_path, &report.summary, sort);
+                    print_inspect_health(&report.health);
+                }
+                if !report.health.passed {
+                    // Preserve the requested report before returning a failed preflight status.
+                    let _ = std::io::stdout().flush();
                     process::exit(1);
-                });
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).expect("serialize inspect summary")
-                );
+                }
             } else {
-                print_inspect_text(&model_path, &summary, sort);
+                let summary = inspect_safetensors_with_options(&model_path, sort, top)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    });
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).expect("serialize inspect summary")
+                    );
+                } else {
+                    print_inspect_text(&model_path, &summary, sort);
+                }
             }
         }
         Commands::Diff {
