@@ -917,7 +917,7 @@ fn test_diff_marks_incomparable_tensors_and_keeps_comparing() {
     let ids = table.lines().find(|line| line.contains("ids")).unwrap();
     assert!(ids.contains("F32 -> I64"));
     assert!(ids.contains("unsupported candidate dtype"));
-    assert_eq!(ids.matches("N/A").count(), 2);
+    assert_eq!(ids.matches("N/A").count(), 4);
     assert!(table.contains("shape mismatch"));
     assert!(table.contains("1.000000"));
 }
@@ -961,6 +961,72 @@ fn test_diff_distinguishes_undefined_metrics_from_zero() {
             "unexpected stderr for {name}: {stderr}"
         );
     }
+}
+
+#[test]
+fn test_diff_reports_sqnr_and_rmse() {
+    let ids = |value: i64| TensorData {
+        name: "e_ids".into(),
+        dtype: DType::I64,
+        shape: vec![1],
+        raw: value.to_le_bytes().to_vec(),
+    };
+    let baseline = [
+        TensorData::from_f32("a_same", vec![2], &[3.0, 4.0]),
+        TensorData::from_f32("b_changed", vec![2], &[3.0, 4.0]),
+        TensorData::from_f32("c_zero_baseline", vec![2], &[0.0, 0.0]),
+        TensorData::from_f32("d_zero_candidate", vec![2], &[3.0, 4.0]),
+        ids(1),
+        TensorData::from_f32("f_removed", vec![1], &[1.0]),
+    ];
+    let candidate = [
+        baseline[0].clone(),
+        TensorData::from_f32("b_changed", vec![2], &[3.0, 4.5]),
+        TensorData::from_f32("c_zero_baseline", vec![2], &[3.0, 4.0]),
+        TensorData::from_f32("d_zero_candidate", vec![2], &[0.0, 0.0]),
+        ids(2),
+    ];
+
+    let output = run_diff(&baseline, &candidate, true);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    // Signal energy is 25. The changed tensor has an error energy of 0.25.
+    let expected = [
+        (None, Some(0.0)),
+        (Some(20.0), Some(0.125_f64.sqrt())),
+        (None, Some(12.5_f64.sqrt())),
+        (Some(0.0), Some(12.5_f64.sqrt())),
+        (None, None),
+        (None, None),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (sqnr, rmse)) in rows.iter().zip(expected) {
+        for (field, value) in [("sqnr_db", sqnr), ("rmse", rmse)] {
+            match value {
+                Some(value) => {
+                    let actual = row[field].as_f64().unwrap();
+                    assert!((actual - value).abs() < 1e-9, "{field}: {row}");
+                }
+                // A plain is_null() would also pass if the field was missing.
+                None => assert_eq!(row.get(field), Some(&serde_json::Value::Null), "{row}"),
+            }
+        }
+    }
+
+    let output = run_diff(&baseline, &candidate, false);
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(table.lines().next().unwrap().contains("SQNR (dB)"));
+    assert!(table.lines().next().unwrap().contains("RMSE"));
+    let columns = |name: &str| -> Vec<&str> {
+        let line = table.lines().find(|line| line.contains(name)).unwrap();
+        // Status, baseline dtype, arrow, candidate dtype, delta, cosine, max diff, SQNR, RMSE
+        line.split_whitespace().skip(7).take(2).collect()
+    };
+    assert_eq!(columns("a_same"), ["N/A", "0.00000e0"]);
+    assert_eq!(columns("b_changed"), ["20.00", "3.53553e-1"]);
+    assert_eq!(columns("c_zero_baseline"), ["N/A", "3.53553e0"]);
+    assert_eq!(columns("d_zero_candidate"), ["0.00", "3.53553e0"]);
+    assert_eq!(columns("e_ids"), ["N/A", "N/A"]);
+    assert_eq!(columns("f_removed"), ["N/A", "N/A"]);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::quantize::{cosine_terms, max_abs_diff};
+use crate::quantize::{cosine_terms, max_abs_diff, rmse, sqnr_db};
 use crate::safetensors::{read_safetensors, DType, TensorData};
 
 /// One row of a checkpoint diff. Byte deltas are candidate minus baseline.
@@ -19,6 +19,8 @@ pub struct TensorDiff {
     pub size_delta_bytes: i64,
     pub cosine_similarity: Option<f64>,
     pub max_abs_diff: Option<f64>,
+    pub sqnr_db: Option<f64>,
+    pub rmse: Option<f64>,
     pub exact_match: Option<bool>,
     pub reason: Option<&'static str>,
 }
@@ -44,6 +46,8 @@ enum Comparison {
     Float {
         cosine: Option<f64>,
         max_diff: f64,
+        sqnr: Option<f64>,
+        rmse: Option<f64>,
         exact_match: bool,
     },
     NonFloat {
@@ -66,6 +70,8 @@ fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) ->
         size_delta_bytes: b.map_or(0, |t| t.raw.len() as i64) - a.map_or(0, |t| t.raw.len() as i64),
         cosine_similarity: None,
         max_abs_diff: None,
+        sqnr_db: None,
+        rmse: None,
         exact_match: None,
         reason: None,
     };
@@ -74,10 +80,14 @@ fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) ->
             Ok(Comparison::Float {
                 cosine,
                 max_diff,
+                sqnr,
+                rmse,
                 exact_match,
             }) => {
                 row.cosine_similarity = cosine;
                 row.max_abs_diff = Some(max_diff);
+                row.sqnr_db = sqnr;
+                row.rmse = rmse;
                 row.exact_match = Some(exact_match);
                 if cosine.is_none() {
                     row.reason = Some("cosine undefined for zero norm");
@@ -202,6 +212,8 @@ fn compare_values(a: &TensorData, b: &TensorData) -> Result<Comparison, &'static
     Ok(Comparison::Float {
         cosine,
         max_diff: max_abs_diff(&x, &y),
+        sqnr: sqnr_db(&x, &y),
+        rmse: rmse(&x, &y),
         exact_match: a.dtype == b.dtype && a.raw == b.raw,
     })
 }

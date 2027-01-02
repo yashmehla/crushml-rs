@@ -961,8 +961,14 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&rows).unwrap());
             } else {
                 println!(
-                    "{:<20} {:<12} {:>12} {:>10} {:>12}  Tensor",
-                    "Status", "DType", "Delta(bytes)", "CosineSim", "MaxAbsDiff"
+                    "{:<20} {:<12} {:>12} {:>10} {:>12} {:>10} {:>12}  Tensor",
+                    "Status",
+                    "DType",
+                    "Delta(bytes)",
+                    "CosineSim",
+                    "MaxAbsDiff",
+                    "SQNR (dB)",
+                    "RMSE"
                 );
                 for row in &rows {
                     let dtype = format!(
@@ -972,13 +978,17 @@ fn main() {
                     );
                     let cosine = row.cosine_similarity.map(|v| format!("{v:.6}"));
                     let max_diff = row.max_abs_diff.map(|v| format!("{v:.5e}"));
+                    let sqnr = row.sqnr_db.map(|v| format!("{v:.2}"));
+                    let rmse = row.rmse.map(|v| format!("{v:.5e}"));
                     let note = row.reason.map(|r| format!(" ({r})")).unwrap_or_default();
                     println!(
-                        "{:<20} {dtype:<12} {:>+12} {:>10} {:>12}  {}{note}",
+                        "{:<20} {dtype:<12} {:>+12} {:>10} {:>12} {:>10} {:>12}  {}{note}",
                         row.status,
                         row.size_delta_bytes,
                         cosine.as_deref().unwrap_or("N/A"),
                         max_diff.as_deref().unwrap_or("N/A"),
+                        sqnr.as_deref().unwrap_or("N/A"),
+                        rmse.as_deref().unwrap_or("N/A"),
                         row.name,
                     );
                 }

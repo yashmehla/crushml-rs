@@ -114,8 +114,13 @@ BF16, I8 and U8). Integer values are compared directly, without applying scale
 tensors. Matching same-dtype non-float tensors (`I64`, `I32`, `I16`, `U64`, `U32`,
 `U16`, and `BOOL`) are compared for exact equality (and integer `max_abs_diff`)
 rather than failing as unsupported. Unavailable metrics appear as `N/A` (`null`
-in JSON), with a missing status or a reason. A zero norm leaves only cosine
-similarity undefined.
+in JSON), with a missing status or a reason. A zero norm leaves cosine similarity
+undefined.
+
+`sqnr_db` and `rmse` use the same formulas as `crushml run`, with the baseline as the
+signal. Both need values that can be decoded as `f32`, so the non-float tensors above
+show `N/A`. SQNR is also `N/A` when the tensors are identical (there is no noise) or
+the baseline is all zeros (there is no signal). RMSE is `0` for identical tensors.
 
 Use `--min-cosine <F64>` (finite, from -1 to 1) and/or `--max-abs <F64>`
 (finite, non-negative) to gate a CI comparison. A tensor passes a limit at
