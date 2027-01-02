@@ -12,7 +12,7 @@ use crushml::codegen::{
     generate_rust_snippet, generate_ts_bundle_snippet,
 };
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
-use crushml::diff::{diff_checkpoints, TensorDiff};
+use crushml::diff::{diff_checkpoints, DiffSummary, TensorDiff};
 use crushml::engine::{
     format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, parse_keep_fp16,
     quantize_checkpoint, run_crush, run_crush_mmap, run_gguf_export, run_gguf_export_with_types,
@@ -136,6 +136,9 @@ enum Commands {
         /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
         #[arg(long)]
         int4_clip_search: bool,
+        /// Preserve original precision for scalar and 1D tensors.
+        #[arg(long)]
+        skip_1d: bool,
         /// Block size for packed INT4 quantization (power of two >= 8).
         #[arg(long, default_value_t = INT4_BLOCK_SIZE)]
         block_size: usize,
@@ -222,6 +225,9 @@ enum Commands {
         /// Hide exact matches with unchanged dtype and size. Checks still run on all tensors.
         #[arg(long)]
         only_changed: bool,
+        /// Show counts and worst finite metrics across all tensors instead of individual rows.
+        #[arg(long)]
+        summary_only: bool,
         /// Fail if any comparable tensor has cosine below this limit (-1 to 1).
         #[arg(long, value_name = "F64", allow_negative_numbers = true, value_parser = parse_min_cosine)]
         min_cosine: Option<f64>,
@@ -283,6 +289,9 @@ enum Commands {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
+        /// Print a Markdown summary for CI reports.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
     },
 }
 
@@ -502,14 +511,18 @@ fn print_eval_text(report: &crushml::eval::RetrievalEvalReport) {
         report.baseline_variant, report.metric_label, report.baseline_self_recall
     );
     println!(
-        "{:<14} {:>12} {:>24}",
-        "Variant", report.metric_label, "Mean Rank Displacement"
+        "{:<14} {:>12} {:>12} {:>12} {:>24}",
+        "Variant",
+        report.metric_label,
+        format!("mrr@{}", report.k),
+        format!("ndcg@{}", report.k),
+        "Mean Rank Displacement"
     );
-    println!("{}", "-".repeat(54));
+    println!("{}", "-".repeat(80));
     for v in &report.variants {
         println!(
-            "{:<14} {:>12.4} {:>24.4}",
-            v.variant, v.recall_at_k, v.mean_rank_displacement
+            "{:<14} {:>12.4} {:>12.4} {:>12.4} {:>24.4}",
+            v.variant, v.recall_at_k, v.mrr_at_k, v.ndcg_at_k, v.mean_rank_displacement
         );
     }
     for v in &report.variants {
@@ -522,10 +535,14 @@ fn print_eval_text(report: &crushml::eval::RetrievalEvalReport) {
         );
         for q in &v.worst_queries {
             println!(
-                "  [q{}] {}={:.4} mean_rank_disp={:.4} | {:?}",
+                "  [q{}] {}={:.4} mrr@{}={:.4} ndcg@{}={:.4} mean_rank_disp={:.4} | {:?}",
                 q.query_index,
                 report.metric_label,
                 q.recall_at_k,
+                report.k,
+                q.mrr_at_k,
+                report.k,
+                q.ndcg_at_k,
                 q.mean_rank_displacement,
                 q.query
             );
@@ -828,6 +845,7 @@ fn main() {
             max_drop,
             min_sqnr,
             int4_clip_search,
+            skip_1d,
             block_size,
             keep_fp16,
             demo,
@@ -937,6 +955,7 @@ fn main() {
                 output_dir: output,
                 max_cosine_drop: max_drop,
                 int4_clip_search,
+                skip_1d,
                 int4_block_size: block_size,
                 keep_fp16: parsed_keep_fp16,
                 demo,
@@ -1169,6 +1188,7 @@ fn main() {
             candidate,
             json,
             only_changed,
+            summary_only,
             min_cosine,
             max_abs,
             strict,
@@ -1178,14 +1198,27 @@ fn main() {
                 process::exit(1);
             });
             // Filter only the display, since hidden rows can still fail a metric check.
-            let visible = rows.iter().filter(|row| {
-                !(only_changed
-                    && row.status == "matched"
-                    && row.exact_match == Some(true)
-                    && row.dtype_changed == Some(false)
-                    && row.size_delta_bytes == 0)
-            });
-            if json {
+            let visible = rows
+                .iter()
+                .filter(|row| !only_changed || !row.is_identical());
+            if summary_only {
+                let summary = DiffSummary::from_rows(&rows);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+                } else {
+                    println!("Total: {}", summary.total);
+                    println!("Matched: {}", summary.matched);
+                    println!("Identical: {}", summary.identical);
+                    println!("Changed: {}", summary.changed);
+                    println!("Missing in baseline: {}", summary.missing_in_baseline);
+                    println!("Missing in candidate: {}", summary.missing_in_candidate);
+                    println!("Dtype changed: {}", summary.dtype_changed);
+                    let cosine = summary.worst_cosine.map(|v| format!("{v:.6}"));
+                    let max_diff = summary.max_abs_diff.map(|v| format!("{v:.5e}"));
+                    println!("Worst cosine: {}", cosine.as_deref().unwrap_or("N/A"));
+                    println!("Max abs diff: {}", max_diff.as_deref().unwrap_or("N/A"));
+                }
+            } else if json {
                 let output: Vec<_> = visible.collect();
                 println!("{}", serde_json::to_string_pretty(&output).unwrap());
             } else {
@@ -1342,6 +1375,7 @@ fn main() {
             batch_size,
             int4_clip_search,
             json,
+            markdown,
         } => {
             #[cfg(not(feature = "eval"))]
             {
@@ -1355,6 +1389,7 @@ fn main() {
                     batch_size,
                     int4_clip_search,
                     json,
+                    markdown,
                 );
                 eprintln!(
                     "Error: `crushml eval` requires the optional `eval` feature. Rebuild with `cargo build --features eval` or run `cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT>`."
@@ -1432,6 +1467,8 @@ fn main() {
                         "{}",
                         serde_json::to_string_pretty(&report).expect("serialize eval report")
                     );
+                } else if markdown {
+                    print!("{}", report.markdown());
                 } else {
                     print_eval_text(&report);
                 }

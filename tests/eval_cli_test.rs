@@ -19,6 +19,26 @@ fn crushml_bin() -> &'static str {
     env!("CARGO_BIN_EXE_crushml")
 }
 
+#[test]
+fn eval_rejects_two_output_formats() {
+    let out = Command::new(crushml_bin())
+        .args([
+            "eval",
+            "model",
+            "--corpus",
+            "c",
+            "--queries",
+            "q",
+            "--json",
+            "--markdown",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("--json") && error.contains("--markdown"));
+}
+
 #[cfg(not(feature = "eval"))]
 #[test]
 fn eval_subcommand_exits_nonzero_with_actionable_message_without_feature() {
@@ -379,6 +399,12 @@ mod eval_feature_tests {
         let v = &report.variants[0];
         assert_eq!(v.variant, EvalVariant::Fp32);
         assert!((v.recall_at_k - 1.0).abs() < 1e-12);
+        assert_eq!(v.mrr_at_k, 1.0);
+        assert_eq!(v.ndcg_at_k, 1.0);
+        for q in &v.worst_queries {
+            assert_eq!(q.mrr_at_k, 1.0);
+            assert_eq!(q.ndcg_at_k, 1.0);
+        }
         assert!(v.mean_rank_displacement.abs() < 1e-12);
         assert_eq!(v.worst_queries.len(), 5);
 
@@ -580,7 +606,45 @@ bert recall
         assert!(names.contains(&EvalVariant::Int8Channel));
         assert!(names.contains(&EvalVariant::Int4Packed));
 
-        // Also check human-readable text mode includes evaluation_mode and recall@4.
+        // Both queries fit within the worst-query limit. Independently recompute
+        // their gains from ranked corpus indices and compare the aggregate JSON fields.
+        for v in &report.variants {
+            assert_eq!(v.worst_queries.len(), 2);
+            let mut reciprocal_sum = 0.0;
+            let mut ndcg_sum = 0.0;
+            for q in &v.worst_queries {
+                let rank = q
+                    .variant_top_k
+                    .iter()
+                    .position(|doc| doc.corpus_index == q.fp32_top_k[0].corpus_index)
+                    .unwrap();
+                let reciprocal = 1.0 / (rank + 1) as f64;
+                let gains = [4.0, 3.0, 2.0, 1.0];
+                let ideal = 4.0 + 3.0 / 3.0_f64.log2() + 1.0 + 1.0 / 5.0_f64.log2();
+                let dcg: f64 = q
+                    .variant_top_k
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, doc)| {
+                        let reference_rank = q
+                            .fp32_top_k
+                            .iter()
+                            .position(|reference| reference.corpus_index == doc.corpus_index)
+                            .unwrap();
+                        gains[reference_rank] / (rank as f64 + 2.0).log2()
+                    })
+                    .sum();
+                let ndcg = dcg / ideal;
+                assert!((q.mrr_at_k - reciprocal).abs() < 1e-12);
+                assert!((q.ndcg_at_k - ndcg).abs() < 1e-12);
+                reciprocal_sum += reciprocal;
+                ndcg_sum += ndcg;
+            }
+            assert!((v.mrr_at_k - reciprocal_sum / 2.0).abs() < 1e-12);
+            assert!((v.ndcg_at_k - ndcg_sum / 2.0).abs() < 1e-12);
+        }
+
+        // Also check human-readable text includes the ranking metrics and cutoff.
         let text_out = Command::new(crushml_bin())
             .args([
                 "eval",
@@ -596,6 +660,10 @@ bert recall
         let stdout = String::from_utf8_lossy(&text_out.stdout);
         assert!(stdout.contains("dequantized_f32_weights"));
         assert!(stdout.contains("recall@4"));
+        assert!(stdout.contains("mrr@4"));
+        assert!(stdout.contains("ndcg@4"));
+        assert!(stdout.contains("mrr@4="));
+        assert!(stdout.contains("ndcg@4="));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -648,6 +716,32 @@ bert recall
         );
         let report: RetrievalEvalReport =
             serde_json::from_slice(&out.stdout).expect("JSON still emitted on threshold failure");
+        let markdown = Command::new(crushml_bin())
+            .args([
+                "eval",
+                dir.to_str().unwrap(),
+                "--corpus",
+                corpus_path.to_str().unwrap(),
+                "--queries",
+                queries_path.to_str().unwrap(),
+                "--variant",
+                "int8_tensor",
+                "--min-recall",
+                "0.99",
+                "--markdown",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(markdown.status.code(), Some(1));
+        let text = String::from_utf8(markdown.stdout).unwrap();
+        assert!(text.contains("evaluation_mode: dequantized_f32_weights"));
+        assert!(text.contains(&report.metric_label));
+        assert!(text.contains("Mean rank displacement"));
+        assert!(text.contains("Worst 5 changed queries"));
+        assert_eq!(text.matches("* q").count(), 5);
+        for q in &report.variants[0].worst_queries {
+            assert!(text.contains(&format!("* q{}:", q.query_index)));
+        }
         assert!(!report.passed);
         assert_eq!(report.failing_variants, vec![EvalVariant::Int8Tensor]);
         assert!(

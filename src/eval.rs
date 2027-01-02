@@ -298,6 +298,23 @@ impl BertEmbeddingModel {
         Ok(map)
     }
 
+    /// Measure where the weights of `variant` differ from the FP32 baseline.
+    ///
+    /// See [`attribute_layer_drift`] for the meaning of the numbers.
+    pub fn layer_drift(
+        &self,
+        variant: EvalVariant,
+        eval_cfg: &EvalConfig,
+    ) -> Result<LayerDriftReport, String> {
+        let baseline = self.build_variant_tensors(EvalVariant::Fp32, eval_cfg.int4_block_size)?;
+        let candidate = self.build_variant_tensors_with_clip_search(
+            variant,
+            eval_cfg.int4_block_size,
+            eval_cfg.int4_clip_search,
+        )?;
+        attribute_layer_drift(&baseline, &candidate)
+    }
+
     /// Generate embeddings for `texts` using `variant` weights.
     pub fn embed<S: AsRef<str>>(
         &self,
@@ -642,6 +659,210 @@ fn non_float_tensor_to_candle(
     }
 }
 
+/// Weight drift of one part of a BERT model, from [`attribute_layer_drift`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentDrift {
+    /// `embeddings`, `encoder.layer.<N>`, `encoder`, `pooler`, or `other`.
+    pub component: String,
+    /// Number of compared weights.
+    pub numel: usize,
+    /// Cosine similarity between the baseline and the candidate weights of this part.
+    pub cosine_similarity: f64,
+    /// Root mean squared error over the weights of this part.
+    pub rmse: f64,
+    /// Share (`0.0..=1.0`) of the model's total squared error, the sum behind its RMSE.
+    pub squared_error_share: f64,
+    /// Share (`0.0..=1.0`) of the model's total cosine error (`1 - cosine_similarity`).
+    pub cosine_error_share: f64,
+}
+
+/// Where two sets of BERT weights differ, from [`attribute_layer_drift`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerDriftReport {
+    /// Always [`EVALUATION_MODE`]: the numbers compare dequantized `f32` weights.
+    pub evaluation_mode: String,
+    /// Cosine similarity over all weights of the model.
+    pub cosine_similarity: f64,
+    /// Root mean squared error over all weights of the model.
+    pub rmse: f64,
+    /// Embeddings, each encoder layer and pooler, with the largest squared error first.
+    pub layers: Vec<ComponentDrift>,
+    /// The same drift with all encoder layers added up, also largest first.
+    pub groups: Vec<ComponentDrift>,
+}
+
+/// Sums from which every drift number is computed. They can be added up across tensors.
+#[derive(Debug, Clone, Copy, Default)]
+struct DriftSums {
+    numel: usize,
+    dot: f64,
+    baseline_sq: f64,
+    candidate_sq: f64,
+    error_sq: f64,
+}
+
+impl DriftSums {
+    fn add(&mut self, other: &DriftSums) {
+        self.numel += other.numel;
+        self.dot += other.dot;
+        self.baseline_sq += other.baseline_sq;
+        self.candidate_sq += other.candidate_sq;
+        self.error_sq += other.error_sq;
+    }
+
+    fn rmse(&self) -> f64 {
+        if self.numel == 0 {
+            0.0
+        } else {
+            (self.error_sq / self.numel as f64).sqrt()
+        }
+    }
+
+    fn cosine_similarity(&self) -> f64 {
+        if self.error_sq == 0.0 {
+            1.0
+        } else if self.baseline_sq == 0.0 || self.candidate_sq == 0.0 {
+            0.0
+        } else {
+            (self.dot / (self.baseline_sq.sqrt() * self.candidate_sq.sqrt())).clamp(-1.0, 1.0)
+        }
+    }
+
+    /// What this part adds to `1 - cosine` of the whole model.
+    ///
+    /// With both models scaled to length 1, `1 - cosine` is half of their squared
+    /// distance, and a squared distance can be added up part by part.
+    fn cosine_error(&self, total: &DriftSums) -> f64 {
+        if total.baseline_sq == 0.0 || total.candidate_sq == 0.0 {
+            return 0.0;
+        }
+        let scale = (total.baseline_sq / total.candidate_sq).sqrt();
+        let distance_sq =
+            self.baseline_sq - 2.0 * scale * self.dot + scale * scale * self.candidate_sq;
+        (distance_sq / (2.0 * total.baseline_sq)).max(0.0)
+    }
+}
+
+/// Encoder layer, embeddings or pooler that a tensor belongs to, with or without a
+/// prefix such as `bert.`.
+fn bert_component(tensor_name: &str) -> String {
+    let parts: Vec<&str> = tensor_name.split('.').collect();
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
+            "encoder" if parts.get(i + 1) == Some(&"layer") => {
+                if let Some(index) = parts.get(i + 2).and_then(|p| p.parse::<usize>().ok()) {
+                    return format!("encoder.layer.{index}");
+                }
+            }
+            "embeddings" | "pooler" => return part.to_string(),
+            _ => {}
+        }
+    }
+    "other".to_string()
+}
+
+fn component_drifts(parts: HashMap<String, DriftSums>, total: &DriftSums) -> Vec<ComponentDrift> {
+    let cosine_error: f64 = parts.values().map(|p| p.cosine_error(total)).sum();
+    let share = |part: f64, whole: f64| if whole > 0.0 { part / whole } else { 0.0 };
+    let mut drifts: Vec<ComponentDrift> = parts
+        .into_iter()
+        .map(|(component, sums)| ComponentDrift {
+            component,
+            numel: sums.numel,
+            cosine_similarity: sums.cosine_similarity(),
+            rmse: sums.rmse(),
+            squared_error_share: share(sums.error_sq, total.error_sq),
+            cosine_error_share: share(sums.cosine_error(total), cosine_error),
+        })
+        .collect();
+    drifts.sort_by(|a, b| {
+        b.squared_error_share
+            .total_cmp(&a.squared_error_share)
+            .then_with(|| a.component.cmp(&b.component))
+    });
+    drifts
+}
+
+/// Compare two sets of BERT weights and show which part of the model differs most.
+///
+/// Both maps usually come from [`BertEmbeddingModel::build_variant_tensors`]. Every `F32`
+/// tensor is compared with the one of the same name, and the errors are added up for the
+/// embeddings, each encoder layer and the pooler. The shares of all parts add up to 1,
+/// unless the weights are equal. A large part such as the embeddings can have the largest
+/// share with a small error per weight, so look at `rmse` as well.
+///
+/// This measures the weights only. How much a weight error changes the final embeddings
+/// also depends on the layer and the input.
+pub fn attribute_layer_drift(
+    baseline: &HashMap<String, Tensor>,
+    candidate: &HashMap<String, Tensor>,
+) -> Result<LayerDriftReport, String> {
+    if let Some(name) = candidate.keys().find(|name| !baseline.contains_key(*name)) {
+        return Err(format!("Tensor '{name}' is missing in the baseline"));
+    }
+
+    // In name order, so that the rounding of the sums does not change between runs.
+    let mut names: Vec<&String> = baseline.keys().collect();
+    names.sort();
+
+    let mut total = DriftSums::default();
+    let mut layers: HashMap<String, DriftSums> = HashMap::new();
+    let mut groups: HashMap<String, DriftSums> = HashMap::new();
+    for name in names {
+        let a = &baseline[name];
+        let b = candidate
+            .get(name)
+            .ok_or_else(|| format!("Tensor '{name}' is missing in the candidate"))?;
+        if a.dims() != b.dims() || a.dtype() != b.dtype() {
+            return Err(format!(
+                "Tensor '{name}' differs in shape or type: {:?} {:?} and {:?} {:?}",
+                a.dtype(),
+                a.dims(),
+                b.dtype(),
+                b.dims()
+            ));
+        }
+        if a.dtype() != CandleDType::F32 {
+            continue;
+        }
+
+        let sums = tensor_drift(a, b).map_err(|e| format!("Failed to read '{name}': {e}"))?;
+        if !(sums.baseline_sq + sums.candidate_sq + sums.error_sq).is_finite() {
+            return Err(format!("Tensor '{name}' contains NaN or infinite values"));
+        }
+        let component = bert_component(name);
+        let group = component.split('.').next().unwrap_or_default().to_string();
+        total.add(&sums);
+        layers.entry(component).or_default().add(&sums);
+        groups.entry(group).or_default().add(&sums);
+    }
+
+    Ok(LayerDriftReport {
+        evaluation_mode: EVALUATION_MODE.to_string(),
+        cosine_similarity: total.cosine_similarity(),
+        rmse: total.rmse(),
+        layers: component_drifts(layers, &total),
+        groups: component_drifts(groups, &total),
+    })
+}
+
+fn tensor_drift(a: &Tensor, b: &Tensor) -> candle_core::Result<DriftSums> {
+    let a = a.flatten_all()?.to_vec1::<f32>()?;
+    let b = b.flatten_all()?.to_vec1::<f32>()?;
+    let mut sums = DriftSums {
+        numel: a.len(),
+        ..DriftSums::default()
+    };
+    for (&x, &y) in a.iter().zip(&b) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        sums.dot += x * y;
+        sums.baseline_sq += x * x;
+        sums.candidate_sq += y * y;
+        sums.error_sq += (x - y) * (x - y);
+    }
+    Ok(sums)
+}
+
 /// Default top-k cutoff for retrieval evaluation (`recall@10`).
 pub const DEFAULT_TOP_K: usize = 10;
 
@@ -661,6 +882,12 @@ pub struct QueryChangeReport {
     pub query_index: usize,
     pub query: String,
     pub recall_at_k: f64,
+    /// Reciprocal rank of the FP32 top document (mean across queries in the variant report).
+    #[serde(default)]
+    pub mrr_at_k: f64,
+    /// Rank-graded NDCG relative to FP32 top-k (mean across queries in the variant report).
+    #[serde(default)]
+    pub ndcg_at_k: f64,
     pub mean_rank_displacement: f64,
     pub fp32_top_k: Vec<RankedDoc>,
     pub variant_top_k: Vec<RankedDoc>,
@@ -671,6 +898,12 @@ pub struct QueryChangeReport {
 pub struct VariantRetrievalReport {
     pub variant: EvalVariant,
     pub recall_at_k: f64,
+    /// Reciprocal rank of the FP32 top document (mean across queries in the variant report).
+    #[serde(default)]
+    pub mrr_at_k: f64,
+    /// Rank-graded NDCG relative to FP32 top-k (mean across queries in the variant report).
+    #[serde(default)]
+    pub ndcg_at_k: f64,
     pub mean_rank_displacement: f64,
     pub worst_queries: Vec<QueryChangeReport>,
 }
@@ -691,6 +924,62 @@ pub struct RetrievalEvalReport {
     pub min_recall: Option<f64>,
     pub passed: bool,
     pub failing_variants: Vec<EvalVariant>,
+}
+
+impl RetrievalEvalReport {
+    /// Render the ranked results as a Markdown summary for CI.
+    pub fn markdown(&self) -> String {
+        use std::fmt::Write;
+        let mut out = format!(
+            "## Retrieval evaluation\n\n`evaluation_mode: {}`\n\n",
+            self.evaluation_mode
+        );
+        writeln!(
+            out,
+            "| Variant | {} | Mean rank displacement |",
+            self.metric_label
+        )
+        .unwrap();
+        out.push_str("| --- | ---: | ---: |\n");
+        for v in &self.variants {
+            writeln!(
+                out,
+                "| `{}` | {:.4} | {:.4} |",
+                v.variant, v.recall_at_k, v.mean_rank_displacement
+            )
+            .unwrap();
+        }
+        for v in &self.variants {
+            writeln!(
+                out,
+                "\n### Worst {} changed queries for `{}`\n",
+                v.worst_queries.len(),
+                v.variant
+            )
+            .unwrap();
+            for q in &v.worst_queries {
+                // Keep user text on one line and escape Markdown punctuation.
+                let mut query = String::new();
+                for c in q.query.chars() {
+                    if c.is_ascii_punctuation() {
+                        query.push('\\');
+                    }
+                    query.push(if c.is_control() { ' ' } else { c });
+                }
+                writeln!(
+                    out,
+                    "* q{}: {} ({} {:.4}, mean rank displacement {:.4})",
+                    q.query_index,
+                    query,
+                    self.metric_label,
+                    q.recall_at_k,
+                    q.mean_rank_displacement
+                )
+                .unwrap();
+            }
+        }
+        out
+    }
 }
 
 /// Read all non-empty trimmed lines from a UTF-8 text file.
@@ -758,8 +1047,47 @@ pub fn rank_corpus_for_query(query: &[f32], corpus: &[Vec<f32>]) -> Vec<RankedDo
     ranked
 }
 
+/// Score the FP32 top document's reciprocal rank and rank-graded NDCG.
+/// Both slices are already truncated to k and contain unique corpus indices.
+/// For NDCG, FP32 rank r (1-based) has linear gain k_eff - r + 1, where
+/// k_eff is the FP32 slice length; documents outside it have zero gain.
+/// DCG discounts each gain by log2(variant_rank + 1), and ideal DCG uses FP32 order.
+/// Empty reference or candidate rankings receive zero for both metrics.
+fn ranking_metrics(fp32_top_k: &[RankedDoc], variant_top_k: &[RankedDoc]) -> (f64, f64) {
+    let Some(top_doc) = fp32_top_k.first() else {
+        return (0.0, 0.0);
+    };
+    let reciprocal_rank = variant_top_k
+        .iter()
+        .position(|doc| doc.corpus_index == top_doc.corpus_index)
+        .map_or(0.0, |rank| 1.0 / (rank + 1) as f64);
+
+    let gains: HashMap<usize, f64> = fp32_top_k
+        .iter()
+        .enumerate()
+        .map(|(rank, doc)| (doc.corpus_index, (fp32_top_k.len() - rank) as f64))
+        .collect();
+    let discounted_gain = |rank: usize, gain: f64| gain / (rank as f64 + 2.0).log2();
+    let ideal_dcg: f64 = fp32_top_k
+        .iter()
+        .enumerate()
+        .map(|(rank, doc)| discounted_gain(rank, gains[&doc.corpus_index]))
+        .sum();
+    let dcg: f64 = variant_top_k
+        .iter()
+        .enumerate()
+        .map(|(rank, doc)| {
+            discounted_gain(rank, gains.get(&doc.corpus_index).copied().unwrap_or(0.0))
+        })
+        .sum();
+    // The reference is nonempty, so ideal_dcg is positive. Clamp only numerical
+    // roundoff; valid rankings are unique and the FP32 order maximizes DCG.
+    (reciprocal_rank, (dcg / ideal_dcg).clamp(0.0, 1.0))
+}
+
 /// Compare full corpus rankings of a candidate variant against FP32 baseline rankings
-/// and produce `recall@k`, mean rank displacement, and the worst-5 changed queries.
+/// and produce `recall@k`, `MRR@k`, `NDCG@k`, mean rank displacement, and the
+/// worst-5 changed queries (ordered by recall and displacement as before).
 pub fn evaluate_variant_retrieval(
     variant: EvalVariant,
     queries: &[String],
@@ -770,6 +1098,8 @@ pub fn evaluate_variant_retrieval(
     let query_count = queries.len();
     let mut query_reports = Vec::with_capacity(query_count);
     let mut total_recall = 0.0_f64;
+    let mut total_mrr = 0.0_f64;
+    let mut total_ndcg = 0.0_f64;
     let mut total_displacement = 0.0_f64;
 
     for (q_idx, query_text) in queries.iter().enumerate() {
@@ -787,6 +1117,7 @@ pub fn evaluate_variant_retrieval(
             .filter(|doc| var_top_set.contains(&doc.corpus_index))
             .count();
         let query_recall = if k == 0 { 0.0 } else { hits as f64 / k as f64 };
+        let (query_mrr, query_ndcg) = ranking_metrics(&fp32_top_k, &var_top_k);
 
         let mut var_rank_by_doc = vec![var_full.len(); var_full.len()];
         for (rank, doc) in var_full.iter().enumerate() {
@@ -808,12 +1139,16 @@ pub fn evaluate_variant_retrieval(
         let mean_rank_displacement = if k == 0 { 0.0 } else { disp_sum / k as f64 };
 
         total_recall += query_recall;
+        total_mrr += query_mrr;
+        total_ndcg += query_ndcg;
         total_displacement += mean_rank_displacement;
 
         query_reports.push(QueryChangeReport {
             query_index: q_idx,
             query: query_text.clone(),
             recall_at_k: query_recall,
+            mrr_at_k: query_mrr,
+            ndcg_at_k: query_ndcg,
             mean_rank_displacement,
             fp32_top_k,
             variant_top_k: var_top_k,
@@ -845,6 +1180,16 @@ pub fn evaluate_variant_retrieval(
     VariantRetrievalReport {
         variant,
         recall_at_k,
+        mrr_at_k: if query_count == 0 {
+            0.0
+        } else {
+            total_mrr / query_count as f64
+        },
+        ndcg_at_k: if query_count == 0 {
+            0.0
+        } else {
+            total_ndcg / query_count as f64
+        },
         mean_rank_displacement,
         worst_queries: query_reports,
     }
@@ -959,6 +1304,137 @@ mod tests {
     use crate::safetensors::write_safetensors;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn ranked(indices: &[usize]) -> Vec<RankedDoc> {
+        indices
+            .iter()
+            .enumerate()
+            .map(|(rank, &corpus_index)| RankedDoc {
+                corpus_index,
+                score: 1.0 / (rank + 1) as f64,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rank_metrics_reward_fp32_order_and_respect_cutoff() {
+        let reference = ranked(&[0, 1, 2, 3, 4, 5]);
+        let query = [String::from("query")];
+        let evaluate = |candidate: Vec<RankedDoc>| {
+            evaluate_variant_retrieval(
+                EvalVariant::Fp16,
+                &query,
+                std::slice::from_ref(&reference),
+                &[candidate],
+                3,
+            )
+        };
+        // Reference gains: 3, 2, 1. Ideal DCG = 3 + 2/log2(3) + 1/2.
+        let ideal = 3.0 + 2.0 / 3.0_f64.log2() + 0.5;
+        let self_report = evaluate(reference.clone());
+        assert_eq!(self_report.recall_at_k, 1.0);
+        assert_eq!(self_report.mrr_at_k, 1.0);
+        assert_eq!(self_report.ndcg_at_k, 1.0);
+
+        let reversed = evaluate(ranked(&[2, 1, 0, 3, 4, 5]));
+        let reversed_ndcg = (1.0 + 2.0 / 3.0_f64.log2() + 1.5) / ideal;
+        assert_eq!(reversed.recall_at_k, 1.0);
+        assert!((reversed.mrr_at_k - 1.0 / 3.0).abs() < 1e-12);
+        assert!((reversed.ndcg_at_k - reversed_ndcg).abs() < 1e-12);
+        assert!((reversed.ndcg_at_k - 0.7899980042460358).abs() < 1e-12);
+        assert!(reversed.ndcg_at_k < 1.0);
+        assert_eq!(reversed.worst_queries[0].mrr_at_k, reversed.mrr_at_k);
+        assert_eq!(reversed.worst_queries[0].ndcg_at_k, reversed.ndcg_at_k);
+
+        let partial = evaluate(ranked(&[4, 0, 1, 2, 3, 5]));
+        let partial_ndcg = (3.0 / 3.0_f64.log2() + 1.0) / ideal;
+        assert!((partial.recall_at_k - 2.0 / 3.0).abs() < 1e-12);
+        assert_eq!(partial.mrr_at_k, 0.5);
+        assert!((partial.ndcg_at_k - partial_ndcg).abs() < 1e-12);
+
+        // The reference's best document is ranked fourth: outside k, MRR is zero.
+        let disjoint = evaluate(ranked(&[3, 4, 5, 0, 1, 2]));
+        assert_eq!(disjoint.recall_at_k, 0.0);
+        assert_eq!(disjoint.mrr_at_k, 0.0);
+        assert_eq!(disjoint.ndcg_at_k, 0.0);
+    }
+
+    #[test]
+    fn rank_metrics_average_all_queries_before_worst_query_truncation() {
+        let queries = (0..7).map(|i| format!("query {i}")).collect::<Vec<_>>();
+        let reference = vec![ranked(&[0, 1, 2]); 7];
+        let mut variant = reference.clone();
+        variant[6] = ranked(&[2, 1, 0]);
+        let report =
+            evaluate_variant_retrieval(EvalVariant::Int8Tensor, &queries, &reference, &variant, 3);
+        assert_eq!(report.worst_queries.len(), WORST_QUERIES_LIMIT);
+        assert_eq!(report.worst_queries[0].query_index, 6);
+        assert_eq!(report.recall_at_k, 1.0);
+        assert!((report.mrr_at_k - (6.0 + 1.0 / 3.0) / 7.0).abs() < 1e-12);
+        assert!((report.ndcg_at_k - (6.0 + 0.7899980042460358) / 7.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rank_metrics_handle_empty_cutoff_single_document_and_tied_scores() {
+        let empty = ranked(&[]);
+        let one = ranked(&[0]);
+        assert_eq!(ranking_metrics(&empty, &empty), (0.0, 0.0));
+        assert_eq!(ranking_metrics(&one, &empty), (0.0, 0.0));
+        assert_eq!(ranking_metrics(&empty, &one), (0.0, 0.0));
+        assert_eq!(ranking_metrics(&one, &one), (1.0, 1.0));
+        assert_eq!(ranking_metrics(&one, &ranked(&[1])), (0.0, 0.0));
+        let reference = rank_corpus_for_query(&[1.0, 0.0], &[vec![1.0, 0.0], vec![1.0, 0.0]]);
+        assert_eq!(
+            reference
+                .iter()
+                .map(|doc| doc.corpus_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(ranking_metrics(&reference, &reference), (1.0, 1.0));
+        let queries = [String::from("query")];
+        let zero = evaluate_variant_retrieval(
+            EvalVariant::Fp32,
+            &queries,
+            std::slice::from_ref(&reference),
+            std::slice::from_ref(&reference),
+            0,
+        );
+        assert_eq!(
+            (zero.recall_at_k, zero.mrr_at_k, zero.ndcg_at_k),
+            (0.0, 0.0, 0.0)
+        );
+        let no_queries = evaluate_variant_retrieval(EvalVariant::Fp32, &[], &[], &[], 3);
+        assert_eq!(
+            (
+                no_queries.recall_at_k,
+                no_queries.mrr_at_k,
+                no_queries.ndcg_at_k
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(no_queries.worst_queries.is_empty());
+    }
+
+    #[test]
+    fn rank_metrics_legacy_json_defaults_to_zero() {
+        let report: VariantRetrievalReport = serde_json::from_value(serde_json::json!({
+            "variant": "fp16",
+            "recall_at_k": 0.5,
+            "mean_rank_displacement": 1.0,
+            "worst_queries": [{
+                "query_index": 0, "query": "legacy", "recall_at_k": 0.5,
+                "mean_rank_displacement": 1.0, "fp32_top_k": [], "variant_top_k": []
+            }]
+        }))
+        .unwrap();
+        assert_eq!(report.recall_at_k, 0.5);
+        assert_eq!(report.mrr_at_k, 0.0);
+        assert_eq!(report.ndcg_at_k, 0.0);
+        assert_eq!(report.worst_queries[0].recall_at_k, 0.5);
+        assert_eq!(report.worst_queries[0].mrr_at_k, 0.0);
+        assert_eq!(report.worst_queries[0].ndcg_at_k, 0.0);
+    }
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1510,5 +1986,163 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The synthetic BERT with three encoder layers, a pooler and an `I64` buffer.
+    fn create_multi_layer_fixture(label: &str) -> PathBuf {
+        let dir = create_single_file_fixture(label);
+        let mut tensors = build_synthetic_bert_tensors();
+        let first_layer: Vec<TensorData> = tensors
+            .iter()
+            .filter(|t| t.name.starts_with("encoder.layer.0."))
+            .cloned()
+            .collect();
+        for layer in 1..3 {
+            let prefix = format!("encoder.layer.{layer}.");
+            tensors.extend(first_layer.iter().map(|t| TensorData {
+                name: t.name.replace("encoder.layer.0.", &prefix),
+                ..t.clone()
+            }));
+        }
+        let pooler: Vec<f32> = (0..64).map(|i| (i as f32 * 0.7).sin()).collect();
+        tensors.push(TensorData::from_f32(
+            "pooler.dense.weight",
+            vec![8, 8],
+            &pooler,
+        ));
+        tensors.push(TensorData {
+            name: "embeddings.position_ids".to_string(),
+            dtype: DType::I64,
+            shape: vec![1, 2],
+            raw: [0i64, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+        write_safetensors(&dir.join("model.safetensors"), &tensors, None).unwrap();
+        dir
+    }
+
+    fn share_sum(drifts: &[ComponentDrift], share: fn(&ComponentDrift) -> f64) -> f64 {
+        drifts.iter().map(share).sum()
+    }
+
+    #[test]
+    fn layer_drift_finds_the_corrupted_layer() {
+        let dir = create_multi_layer_fixture("drift-corrupt");
+        let model = BertEmbeddingModel::from_dir(&dir).unwrap();
+        let baseline = model.build_variant_tensors(EvalVariant::Fp32, 32).unwrap();
+
+        for corrupted in 0..3 {
+            // Small rounding errors everywhere, and a clear error in one layer.
+            let mut weights = model.build_variant_tensors(EvalVariant::Fp16, 32).unwrap();
+            let name = format!("encoder.layer.{corrupted}.output.dense.weight");
+            let broken = (&weights[&name] * -1.0).unwrap();
+            weights.insert(name, broken);
+
+            let report = attribute_layer_drift(&baseline, &weights).unwrap();
+            assert_eq!(report.layers.len(), 5);
+            let worst = &report.layers[0];
+            assert_eq!(worst.component, format!("encoder.layer.{corrupted}"));
+            assert!(worst.squared_error_share > 0.99);
+            assert!(worst.cosine_error_share > 0.99);
+            assert!(worst.cosine_similarity < report.layers[1].cosine_similarity);
+            assert!(worst.rmse > 100.0 * report.layers[1].rmse);
+            assert_eq!(report.groups[0].component, "encoder");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layer_drift_adds_up_to_the_whole_model() {
+        let dir = create_multi_layer_fixture("drift-sum");
+        let model = BertEmbeddingModel::from_dir(&dir).unwrap();
+        let cfg = EvalConfig::default();
+        let baseline = model.build_variant_tensors(EvalVariant::Fp32, 32).unwrap();
+
+        for variant in EvalVariant::QUANTIZED {
+            let report = model.layer_drift(variant, &cfg).unwrap();
+            assert_eq!(report.evaluation_mode, "dequantized_f32_weights");
+
+            // The overall numbers, computed directly from all weights in one vector.
+            let candidate = model.build_variant_tensors(variant, 32).unwrap();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for (name, tensor) in &baseline {
+                if tensor.dtype() == CandleDType::F32 {
+                    a.extend(tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap());
+                    b.extend(
+                        candidate[name]
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<f32>()
+                            .unwrap(),
+                    );
+                }
+            }
+            let error_sq: f64 = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+                .sum();
+            assert!((report.rmse - (error_sq / a.len() as f64).sqrt()).abs() < 1e-12);
+            assert!((report.cosine_similarity - cosine_similarity_f32(&a, &b)).abs() < 1e-12);
+
+            for drifts in [&report.layers, &report.groups] {
+                assert_eq!(drifts.iter().map(|d| d.numel).sum::<usize>(), a.len());
+                assert!((share_sum(drifts, |d| d.squared_error_share) - 1.0).abs() < 1e-9);
+                assert!((share_sum(drifts, |d| d.cosine_error_share) - 1.0).abs() < 1e-9);
+            }
+            let mut groups: Vec<&str> = report.groups.iter().map(|g| &*g.component).collect();
+            groups.sort_unstable();
+            assert_eq!(groups, ["embeddings", "encoder", "pooler"]);
+        }
+
+        // Nothing changed: no error, and no shares either.
+        let same = model.layer_drift(EvalVariant::Fp32, &cfg).unwrap();
+        assert_eq!((same.cosine_similarity, same.rmse), (1.0, 0.0));
+        assert_eq!(share_sum(&same.layers, |d| d.squared_error_share), 0.0);
+        assert_eq!(share_sum(&same.layers, |d| d.cosine_error_share), 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layer_drift_groups_tensor_names() {
+        for (name, component) in [
+            ("embeddings.word_embeddings.weight", "embeddings"),
+            ("bert.embeddings.LayerNorm.bias", "embeddings"),
+            (
+                "encoder.layer.11.attention.self.key.weight",
+                "encoder.layer.11",
+            ),
+            (
+                "bert.encoder.layer.2.output.dense.weight",
+                "encoder.layer.2",
+            ),
+            ("pooler.dense.weight", "pooler"),
+            ("cls.predictions.bias", "other"),
+        ] {
+            assert_eq!(bert_component(name), component, "{name}");
+        }
+    }
+
+    #[test]
+    fn layer_drift_rejects_weights_that_do_not_match() {
+        let map = |name: &str, values: &[f32]| {
+            let tensor = Tensor::from_vec(values.to_vec(), values.len(), &Device::Cpu).unwrap();
+            HashMap::from([(name.to_string(), tensor)])
+        };
+        let base = map("pooler.dense.bias", &[1.0, 2.0]);
+        for (candidate, message) in [
+            (HashMap::new(), "missing in the candidate"),
+            (map("pooler.dense.bias", &[1.0]), "differs in shape or type"),
+            (
+                map("pooler.dense.bias", &[1.0, f32::NAN]),
+                "contains NaN or infinite values",
+            ),
+        ] {
+            let err = attribute_layer_drift(&base, &candidate).unwrap_err();
+            assert!(err.contains("'pooler.dense.bias'"), "{err}");
+            assert!(err.contains(message), "{err}");
+        }
+        let err = attribute_layer_drift(&HashMap::new(), &base).unwrap_err();
+        assert!(err.contains("missing in the baseline"), "{err}");
     }
 }

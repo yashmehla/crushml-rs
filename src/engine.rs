@@ -31,6 +31,7 @@ pub struct CrushConfig {
     pub output_dir: PathBuf,
     pub max_cosine_drop: f64,
     pub int4_clip_search: bool,
+    pub skip_1d: bool,
     pub int4_block_size: usize,
     /// Layer name patterns (case-insensitive substrings) kept in FP16 for INT8/INT4 variants.
     pub keep_fp16: Vec<String>,
@@ -45,6 +46,7 @@ impl Default for CrushConfig {
             output_dir: PathBuf::from(".crushml"),
             max_cosine_drop: 0.015,
             int4_clip_search: false,
+            skip_1d: false,
             int4_block_size: INT4_BLOCK_SIZE,
             keep_fp16: Vec::new(),
             demo: false,
@@ -308,6 +310,7 @@ fn declare_outputs(
 }
 
 /// The tensor list and metadata of a variant's output file.
+#[allow(clippy::too_many_arguments)]
 fn variant_header(
     variant: usize,
     infos: &[TensorInfo],
@@ -315,17 +318,22 @@ fn variant_header(
     passthrough: &[usize],
     mut metadata: BTreeMap<String, String>,
     int4_block_size: usize,
+    skip_1d: bool,
     keep_fp16_patterns: &[String],
 ) -> Result<(Vec<TensorInfo>, BTreeMap<String, String>), String> {
     let mut declared: Vec<TensorInfo> = floats
         .iter()
         .flat_map(|&i| {
-            declare_outputs(
-                variant,
-                &infos[i],
-                int4_block_size,
-                is_kept_fp16(&infos[i].name, keep_fp16_patterns),
-            )
+            if skip_1d && variant >= INT8_TENSOR && infos[i].shape.len() <= 1 {
+                vec![infos[i].clone()]
+            } else {
+                declare_outputs(
+                    variant,
+                    &infos[i],
+                    int4_block_size,
+                    is_kept_fp16(&infos[i].name, keep_fp16_patterns),
+                )
+            }
         })
         .collect();
     declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
@@ -346,7 +354,10 @@ fn variant_header(
     if variant == INT4 {
         let shapes: BTreeMap<String, Vec<usize>> = floats
             .iter()
-            .filter(|&&i| !is_kept_fp16(&infos[i].name, keep_fp16_patterns))
+            .filter(|&&i| {
+                (!skip_1d || infos[i].shape.len() > 1)
+                    && !is_kept_fp16(&infos[i].name, keep_fp16_patterns)
+            })
             .map(|&i| (infos[i].name.clone(), infos[i].shape.clone()))
             .collect();
         metadata.insert(
@@ -769,6 +780,7 @@ pub fn quantize_checkpoint(input: &Path, precision: &str, output: &Path) -> Resu
         &passthrough,
         reader.metadata.clone(),
         INT4_BLOCK_SIZE,
+        false,
         &[],
     )?;
     let writer = SafetensorsWriter::create_new(output, &declared, Some(metadata))?;
@@ -934,6 +946,7 @@ fn run_crush_with_source(
             &passthrough,
             base_metadata.clone(),
             int4_block_size,
+            config.skip_1d,
             &keep_fp16_patterns,
         )?;
         writers.push(Some(SafetensorsWriter::create_new(
@@ -967,13 +980,19 @@ fn run_crush_with_source(
 
     // One tensor at a time: load it, quantize it, write it, then drop it.
     for &index in &floats {
-        let (values, shape, name) = source.with_tensor_bytes(index, |info, raw| {
-            Ok((
-                decode_f32(&info.dtype, &info.name, raw)?,
-                info.shape.clone(),
-                info.name.clone(),
-            ))
-        })?;
+        let (values, shape, name, original_raw) =
+            source.with_tensor_bytes(index, |info, raw| {
+                Ok((
+                    decode_f32(&info.dtype, &info.name, raw)?,
+                    info.shape.clone(),
+                    info.name.clone(),
+                    if config.skip_1d && info.shape.len() <= 1 {
+                        Some(raw.to_vec())
+                    } else {
+                        None
+                    },
+                ))
+            })?;
         let shape = &shape;
         let name = &name;
 
@@ -989,9 +1008,31 @@ fn run_crush_with_source(
             writer.push(&fp16)?;
         }
 
-        let kept_fp16 = is_kept_fp16(name, &keep_fp16_patterns);
+        let skip_1d = config.skip_1d && shape.len() <= 1;
+        let kept_fp16 = !skip_1d && is_kept_fp16(name, &keep_fp16_patterns);
         let fp16_recon = dequantize_fp16_bytes(&fp16);
-        let (recon, latency_raws) = if kept_fp16 {
+
+        let (recon, latency_raws) = if skip_1d {
+            for variant in [INT8_TENSOR, INT8_CHANNEL, INT4] {
+                if let Some(writer) = writers[variant].as_mut() {
+                    writer.push(
+                        original_raw
+                            .as_deref()
+                            .expect("1D tensor bytes must be preserved when skipping"),
+                    )?;
+                }
+            }
+            (
+                [
+                    values.clone(),
+                    fp16_recon,
+                    values.clone(),
+                    values.clone(),
+                    values.clone(),
+                ],
+                None,
+            )
+        } else if kept_fp16 {
             fp16_kept_tensors.push(name.clone());
             for variant in [INT8_TENSOR, INT8_CHANNEL, INT4] {
                 if let Some(writer) = writers[variant].as_mut() {
@@ -1021,7 +1062,7 @@ fn run_crush_with_source(
                 int8.push((dequantize_int8(&q, shape), raw));
             }
 
-            // Packed INT4 (2 weights per byte)
+            // Packed INT4
             let q4 = quantize_int4_packed_with_clip_search(
                 &values,
                 int4_block_size,

@@ -193,6 +193,7 @@ crushml run model.safetensors --min-sqnr 30
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
 | run | `--min-sqnr <DB>` | Exit with code 1 if the recommended variant's SQNR is below this many dB (any finite number). N/A passes. Cannot be combined with `--ui` or `--format gguf`. |
 | diff | `--only-changed` | Hide exact matches with the same dtype and size in text or JSON. All rows still participate in threshold checks. |
+| diff | `--summary-only` | Show counts and worst finite metrics instead of tensor rows (text or one JSON object). Counts cover all tensors, even with `--only-changed`; matched tensors not confirmed identical count as changed. Unavailable metrics are `N/A` in text or `null` in JSON. |
 | diff | `--min-cosine <F64>` | Fail the comparison if a comparable tensor has cosine similarity below this limit. |
 | diff | `--max-abs <F64>` | Fail the comparison if a comparable tensor has a greater maximum absolute difference. |
 | diff | `--strict` | Also fail for missing or shape-mismatched tensors. |
@@ -404,7 +405,7 @@ Bash and PowerShell commands enable completions for the current session.
 
 ## Library Usage
 
-Five runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
+Six runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
 
 ```bash
 cargo run --example demo_sweep             # demo sweep; writes artifacts under .crushml/
@@ -412,6 +413,7 @@ cargo run --example safetensors_roundtrip  # write a .safetensors file, read it 
 cargo run --example diff_checkpoints       # compare two checkpoints
 cargo run --example gguf_roundtrip         # export to GGUF and read it back
 cargo run --example onnx_quantize          # quantize a tiny ONNX model to FP16 and INT8
+cargo run --example dequant_roundtrip      # unpack INT4 back to F32 and check it
 ```
 
 ```rust
@@ -500,7 +502,7 @@ To evaluate BERT-style embedding models (such as `sentence-transformers/all-Mini
 
 ```bash
 cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT> \
-  [--variant <NAME>] [--min-recall <0.0..=1.0>] [--pooling mean|cls] [--batch-size <N>] [--json]
+  [--variant <NAME>] [--min-recall <0.0..=1.0>] [--pooling mean|cls] [--batch-size <N>] [--json | --markdown]
 ```
 
 | Option | Default | Description |
@@ -509,10 +511,19 @@ cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <Q
 | `--corpus <CORPUS_TXT>` | — | UTF-8 text file with one corpus document per non-empty line. |
 | `--queries <QUERIES_TXT>` | — | UTF-8 text file with one query per non-empty line. |
 | `--variant <NAME>` | all quantized variants | Evaluate a single variant (`fp32_baseline`, `fp16`, `int8_tensor`, `int8_channel`, `int4_packed`) instead of all four quantized variants. |
+| `--markdown` | off | Print a Markdown table and up to five worst queries per variant. Cannot be combined with `--json`. |
 | `--min-recall <0.0..=1.0>` | none | Fail with exit code `1` if any evaluated variant falls below this `recall@k` threshold (`k = min(10, corpus.len())`). |
 | `--pooling <mean\|cls>` | `mean` | Token pooling strategy (masked mean pooling or CLS token pooling). |
 | `--batch-size <N>` | all texts | Maximum texts per forward pass, at least 1. Corpus and queries are batched separately in their original order. |
-| `--json` | off | Emit structured JSON including `evaluation_mode: "dequantized_f32_weights"`, per-variant `recall@k`, mean rank displacement, and the 5 most-changed queries. |
+| `--json` | off | Emit structured JSON including `evaluation_mode: "dequantized_f32_weights"`, per-variant `recall@k`, `mrr_at_k`, `ndcg_at_k`, mean rank displacement, and the 5 most-changed queries. |
+
+**Retrieval ranking metrics.** All three metrics compare the candidate's top-`k` against the FP32 reference (`k = min(10, corpus.len())`); scores are averaged across all queries, and the reported worst queries also include their individual scores.
+
+- `recall@k` measures set overlap, regardless of rank order.
+- `MRR@k` is the mean reciprocal rank of the FP32 first-ranked document: `1 / rank` if the candidate retrieves it within top-`k`, otherwise `0`.
+- `NDCG@k` measures order using linear gains derived from FP32 rank. The reference's rank `r` (1-based) has gain `k - r + 1`; documents outside FP32 top-`k` have gain zero. DCG sums `gain / log2(candidate_rank + 1)`; NDCG divides that by the ideal DCG in FP32 order. These are surrogate relevance grades, not human relevance judgments.
+
+The deterministic ranking tie-break remains ascending corpus index for equal cosine scores. Identical nonempty rankings give all three metrics `1.0`; reversing distinct ranks lowers MRR and NDCG even if recall stays `1.0`. A disjoint top-`k` gives zero for all three. The recall threshold and worst-query ordering are unchanged. Older JSON reports without the new fields deserialize with `0.0` defaults (not a measured score).
 
 Running `crushml eval` on a binary built without `--features eval` exits with code `1` and prints instructions to rebuild with `--features eval`.
 
@@ -524,6 +535,7 @@ cargo test --features eval
 - **Zero impact on default builds:** Default `cargo build` and `cargo test` remain completely free of `candle` and `tokenizers` dependencies and preserve the crate MSRV (Rust 1.75).
 - **Pure-Rust tokenizer backend & MSRV:** `--features eval` enables `candle-core`, `candle-nn`, `candle-transformers`, and `tokenizers` with `default-features = false, features = ["fancy-regex"]` (no `onig` / C++ regex toolchain required across Linux, macOS, and Windows). Building with `--features eval` requires **Rust 1.89+** due to transitive `candle` dependencies.
 - **Evaluation mode:** `crushml::eval::BertEmbeddingModel` loads `config.json`, `tokenizer.json`, and `model.safetensors` (or sharded `model.safetensors.index.json`), quantizes and immediately dequantizes floating-point weights in memory for `fp16`, `int8_tensor`, `int8_channel`, and `int4_packed`, applies masked mean pooling (default) or CLS pooling plus L2 normalization, and labels every output batch with `evaluation_mode: "dequantized_f32_weights"` (measuring dequantized-weight numerical fidelity, not integer kernel execution or inference latency).
+- **Drift per layer (library):** `BertEmbeddingModel::layer_drift(variant, &config)` compares the dequantized weights with the FP32 baseline and lists the embeddings, each encoder layer and the pooler with their cosine similarity, RMSE and share of the total error, largest first. Use it to find the layers to keep in `FP16` when `recall@k` drops. It measures weight error, not the effect on the final embeddings.
 
 ---
 

@@ -27,6 +27,61 @@ pub struct TensorDiff {
     pub reason: Option<&'static str>,
 }
 
+impl TensorDiff {
+    /// True when the tensor matched exactly without a dtype or size change.
+    pub fn is_identical(&self) -> bool {
+        self.status == "matched"
+            && self.exact_match == Some(true)
+            && self.dtype_changed == Some(false)
+            && self.size_delta_bytes == 0
+    }
+}
+
+/// Aggregate counts and finite metric extrema over the complete checkpoint diff.
+#[derive(Debug, Default, Serialize)]
+pub struct DiffSummary {
+    pub total: usize,
+    pub matched: usize,
+    pub identical: usize,
+    pub changed: usize,
+    pub missing_in_baseline: usize,
+    pub missing_in_candidate: usize,
+    pub dtype_changed: usize,
+    pub worst_cosine: Option<f64>,
+    pub max_abs_diff: Option<f64>,
+}
+
+impl DiffSummary {
+    pub fn from_rows(rows: &[TensorDiff]) -> Self {
+        let mut summary = Self {
+            total: rows.len(),
+            ..Self::default()
+        };
+        for row in rows {
+            if row.baseline_dtype.is_none() {
+                summary.missing_in_baseline += 1;
+            } else if row.candidate_dtype.is_none() {
+                summary.missing_in_candidate += 1;
+            } else {
+                summary.matched += 1;
+                if row.is_identical() {
+                    summary.identical += 1;
+                } else {
+                    summary.changed += 1;
+                }
+                summary.dtype_changed += usize::from(row.dtype_changed == Some(true));
+            }
+            if let Some(v) = row.cosine_similarity.filter(|v| v.is_finite()) {
+                summary.worst_cosine = Some(summary.worst_cosine.map_or(v, |old| old.min(v)));
+            }
+            if let Some(v) = row.max_abs_diff.filter(|v| v.is_finite()) {
+                summary.max_abs_diff = Some(summary.max_abs_diff.map_or(v, |old| old.max(v)));
+            }
+        }
+        summary
+    }
+}
+
 /// Return one row per tensor in the union of the two checkpoints, sorted by name.
 ///
 /// Both inputs have to be `.onnx` models or both `.safetensors` checkpoints.
