@@ -298,6 +298,23 @@ impl BertEmbeddingModel {
         Ok(map)
     }
 
+    /// Measure where the weights of `variant` differ from the FP32 baseline.
+    ///
+    /// See [`attribute_layer_drift`] for the meaning of the numbers.
+    pub fn layer_drift(
+        &self,
+        variant: EvalVariant,
+        eval_cfg: &EvalConfig,
+    ) -> Result<LayerDriftReport, String> {
+        let baseline = self.build_variant_tensors(EvalVariant::Fp32, eval_cfg.int4_block_size)?;
+        let candidate = self.build_variant_tensors_with_clip_search(
+            variant,
+            eval_cfg.int4_block_size,
+            eval_cfg.int4_clip_search,
+        )?;
+        attribute_layer_drift(&baseline, &candidate)
+    }
+
     /// Generate embeddings for `texts` using `variant` weights.
     pub fn embed<S: AsRef<str>>(
         &self,
@@ -640,6 +657,210 @@ fn non_float_tensor_to_candle(
         }
         _ => Ok(None),
     }
+}
+
+/// Weight drift of one part of a BERT model, from [`attribute_layer_drift`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentDrift {
+    /// `embeddings`, `encoder.layer.<N>`, `encoder`, `pooler`, or `other`.
+    pub component: String,
+    /// Number of compared weights.
+    pub numel: usize,
+    /// Cosine similarity between the baseline and the candidate weights of this part.
+    pub cosine_similarity: f64,
+    /// Root mean squared error over the weights of this part.
+    pub rmse: f64,
+    /// Share (`0.0..=1.0`) of the model's total squared error, the sum behind its RMSE.
+    pub squared_error_share: f64,
+    /// Share (`0.0..=1.0`) of the model's total cosine error (`1 - cosine_similarity`).
+    pub cosine_error_share: f64,
+}
+
+/// Where two sets of BERT weights differ, from [`attribute_layer_drift`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerDriftReport {
+    /// Always [`EVALUATION_MODE`]: the numbers compare dequantized `f32` weights.
+    pub evaluation_mode: String,
+    /// Cosine similarity over all weights of the model.
+    pub cosine_similarity: f64,
+    /// Root mean squared error over all weights of the model.
+    pub rmse: f64,
+    /// Embeddings, each encoder layer and pooler, with the largest squared error first.
+    pub layers: Vec<ComponentDrift>,
+    /// The same drift with all encoder layers added up, also largest first.
+    pub groups: Vec<ComponentDrift>,
+}
+
+/// Sums from which every drift number is computed. They can be added up across tensors.
+#[derive(Debug, Clone, Copy, Default)]
+struct DriftSums {
+    numel: usize,
+    dot: f64,
+    baseline_sq: f64,
+    candidate_sq: f64,
+    error_sq: f64,
+}
+
+impl DriftSums {
+    fn add(&mut self, other: &DriftSums) {
+        self.numel += other.numel;
+        self.dot += other.dot;
+        self.baseline_sq += other.baseline_sq;
+        self.candidate_sq += other.candidate_sq;
+        self.error_sq += other.error_sq;
+    }
+
+    fn rmse(&self) -> f64 {
+        if self.numel == 0 {
+            0.0
+        } else {
+            (self.error_sq / self.numel as f64).sqrt()
+        }
+    }
+
+    fn cosine_similarity(&self) -> f64 {
+        if self.error_sq == 0.0 {
+            1.0
+        } else if self.baseline_sq == 0.0 || self.candidate_sq == 0.0 {
+            0.0
+        } else {
+            (self.dot / (self.baseline_sq.sqrt() * self.candidate_sq.sqrt())).clamp(-1.0, 1.0)
+        }
+    }
+
+    /// What this part adds to `1 - cosine` of the whole model.
+    ///
+    /// With both models scaled to length 1, `1 - cosine` is half of their squared
+    /// distance, and a squared distance can be added up part by part.
+    fn cosine_error(&self, total: &DriftSums) -> f64 {
+        if total.baseline_sq == 0.0 || total.candidate_sq == 0.0 {
+            return 0.0;
+        }
+        let scale = (total.baseline_sq / total.candidate_sq).sqrt();
+        let distance_sq =
+            self.baseline_sq - 2.0 * scale * self.dot + scale * scale * self.candidate_sq;
+        (distance_sq / (2.0 * total.baseline_sq)).max(0.0)
+    }
+}
+
+/// Encoder layer, embeddings or pooler that a tensor belongs to, with or without a
+/// prefix such as `bert.`.
+fn bert_component(tensor_name: &str) -> String {
+    let parts: Vec<&str> = tensor_name.split('.').collect();
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
+            "encoder" if parts.get(i + 1) == Some(&"layer") => {
+                if let Some(index) = parts.get(i + 2).and_then(|p| p.parse::<usize>().ok()) {
+                    return format!("encoder.layer.{index}");
+                }
+            }
+            "embeddings" | "pooler" => return part.to_string(),
+            _ => {}
+        }
+    }
+    "other".to_string()
+}
+
+fn component_drifts(parts: HashMap<String, DriftSums>, total: &DriftSums) -> Vec<ComponentDrift> {
+    let cosine_error: f64 = parts.values().map(|p| p.cosine_error(total)).sum();
+    let share = |part: f64, whole: f64| if whole > 0.0 { part / whole } else { 0.0 };
+    let mut drifts: Vec<ComponentDrift> = parts
+        .into_iter()
+        .map(|(component, sums)| ComponentDrift {
+            component,
+            numel: sums.numel,
+            cosine_similarity: sums.cosine_similarity(),
+            rmse: sums.rmse(),
+            squared_error_share: share(sums.error_sq, total.error_sq),
+            cosine_error_share: share(sums.cosine_error(total), cosine_error),
+        })
+        .collect();
+    drifts.sort_by(|a, b| {
+        b.squared_error_share
+            .total_cmp(&a.squared_error_share)
+            .then_with(|| a.component.cmp(&b.component))
+    });
+    drifts
+}
+
+/// Compare two sets of BERT weights and show which part of the model differs most.
+///
+/// Both maps usually come from [`BertEmbeddingModel::build_variant_tensors`]. Every `F32`
+/// tensor is compared with the one of the same name, and the errors are added up for the
+/// embeddings, each encoder layer and the pooler. The shares of all parts add up to 1,
+/// unless the weights are equal. A large part such as the embeddings can have the largest
+/// share with a small error per weight, so look at `rmse` as well.
+///
+/// This measures the weights only. How much a weight error changes the final embeddings
+/// also depends on the layer and the input.
+pub fn attribute_layer_drift(
+    baseline: &HashMap<String, Tensor>,
+    candidate: &HashMap<String, Tensor>,
+) -> Result<LayerDriftReport, String> {
+    if let Some(name) = candidate.keys().find(|name| !baseline.contains_key(*name)) {
+        return Err(format!("Tensor '{name}' is missing in the baseline"));
+    }
+
+    // In name order, so that the rounding of the sums does not change between runs.
+    let mut names: Vec<&String> = baseline.keys().collect();
+    names.sort();
+
+    let mut total = DriftSums::default();
+    let mut layers: HashMap<String, DriftSums> = HashMap::new();
+    let mut groups: HashMap<String, DriftSums> = HashMap::new();
+    for name in names {
+        let a = &baseline[name];
+        let b = candidate
+            .get(name)
+            .ok_or_else(|| format!("Tensor '{name}' is missing in the candidate"))?;
+        if a.dims() != b.dims() || a.dtype() != b.dtype() {
+            return Err(format!(
+                "Tensor '{name}' differs in shape or type: {:?} {:?} and {:?} {:?}",
+                a.dtype(),
+                a.dims(),
+                b.dtype(),
+                b.dims()
+            ));
+        }
+        if a.dtype() != CandleDType::F32 {
+            continue;
+        }
+
+        let sums = tensor_drift(a, b).map_err(|e| format!("Failed to read '{name}': {e}"))?;
+        if !(sums.baseline_sq + sums.candidate_sq + sums.error_sq).is_finite() {
+            return Err(format!("Tensor '{name}' contains NaN or infinite values"));
+        }
+        let component = bert_component(name);
+        let group = component.split('.').next().unwrap_or_default().to_string();
+        total.add(&sums);
+        layers.entry(component).or_default().add(&sums);
+        groups.entry(group).or_default().add(&sums);
+    }
+
+    Ok(LayerDriftReport {
+        evaluation_mode: EVALUATION_MODE.to_string(),
+        cosine_similarity: total.cosine_similarity(),
+        rmse: total.rmse(),
+        layers: component_drifts(layers, &total),
+        groups: component_drifts(groups, &total),
+    })
+}
+
+fn tensor_drift(a: &Tensor, b: &Tensor) -> candle_core::Result<DriftSums> {
+    let a = a.flatten_all()?.to_vec1::<f32>()?;
+    let b = b.flatten_all()?.to_vec1::<f32>()?;
+    let mut sums = DriftSums {
+        numel: a.len(),
+        ..DriftSums::default()
+    };
+    for (&x, &y) in a.iter().zip(&b) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        sums.dot += x * y;
+        sums.baseline_sq += x * x;
+        sums.candidate_sq += y * y;
+        sums.error_sq += (x - y) * (x - y);
+    }
+    Ok(sums)
 }
 
 /// Default top-k cutoff for retrieval evaluation (`recall@10`).
@@ -1709,5 +1930,163 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The synthetic BERT with three encoder layers, a pooler and an `I64` buffer.
+    fn create_multi_layer_fixture(label: &str) -> PathBuf {
+        let dir = create_single_file_fixture(label);
+        let mut tensors = build_synthetic_bert_tensors();
+        let first_layer: Vec<TensorData> = tensors
+            .iter()
+            .filter(|t| t.name.starts_with("encoder.layer.0."))
+            .cloned()
+            .collect();
+        for layer in 1..3 {
+            let prefix = format!("encoder.layer.{layer}.");
+            tensors.extend(first_layer.iter().map(|t| TensorData {
+                name: t.name.replace("encoder.layer.0.", &prefix),
+                ..t.clone()
+            }));
+        }
+        let pooler: Vec<f32> = (0..64).map(|i| (i as f32 * 0.7).sin()).collect();
+        tensors.push(TensorData::from_f32(
+            "pooler.dense.weight",
+            vec![8, 8],
+            &pooler,
+        ));
+        tensors.push(TensorData {
+            name: "embeddings.position_ids".to_string(),
+            dtype: DType::I64,
+            shape: vec![1, 2],
+            raw: [0i64, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+        write_safetensors(&dir.join("model.safetensors"), &tensors, None).unwrap();
+        dir
+    }
+
+    fn share_sum(drifts: &[ComponentDrift], share: fn(&ComponentDrift) -> f64) -> f64 {
+        drifts.iter().map(share).sum()
+    }
+
+    #[test]
+    fn layer_drift_finds_the_corrupted_layer() {
+        let dir = create_multi_layer_fixture("drift-corrupt");
+        let model = BertEmbeddingModel::from_dir(&dir).unwrap();
+        let baseline = model.build_variant_tensors(EvalVariant::Fp32, 32).unwrap();
+
+        for corrupted in 0..3 {
+            // Small rounding errors everywhere, and a clear error in one layer.
+            let mut weights = model.build_variant_tensors(EvalVariant::Fp16, 32).unwrap();
+            let name = format!("encoder.layer.{corrupted}.output.dense.weight");
+            let broken = (&weights[&name] * -1.0).unwrap();
+            weights.insert(name, broken);
+
+            let report = attribute_layer_drift(&baseline, &weights).unwrap();
+            assert_eq!(report.layers.len(), 5);
+            let worst = &report.layers[0];
+            assert_eq!(worst.component, format!("encoder.layer.{corrupted}"));
+            assert!(worst.squared_error_share > 0.99);
+            assert!(worst.cosine_error_share > 0.99);
+            assert!(worst.cosine_similarity < report.layers[1].cosine_similarity);
+            assert!(worst.rmse > 100.0 * report.layers[1].rmse);
+            assert_eq!(report.groups[0].component, "encoder");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layer_drift_adds_up_to_the_whole_model() {
+        let dir = create_multi_layer_fixture("drift-sum");
+        let model = BertEmbeddingModel::from_dir(&dir).unwrap();
+        let cfg = EvalConfig::default();
+        let baseline = model.build_variant_tensors(EvalVariant::Fp32, 32).unwrap();
+
+        for variant in EvalVariant::QUANTIZED {
+            let report = model.layer_drift(variant, &cfg).unwrap();
+            assert_eq!(report.evaluation_mode, "dequantized_f32_weights");
+
+            // The overall numbers, computed directly from all weights in one vector.
+            let candidate = model.build_variant_tensors(variant, 32).unwrap();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for (name, tensor) in &baseline {
+                if tensor.dtype() == CandleDType::F32 {
+                    a.extend(tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap());
+                    b.extend(
+                        candidate[name]
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<f32>()
+                            .unwrap(),
+                    );
+                }
+            }
+            let error_sq: f64 = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+                .sum();
+            assert!((report.rmse - (error_sq / a.len() as f64).sqrt()).abs() < 1e-12);
+            assert!((report.cosine_similarity - cosine_similarity_f32(&a, &b)).abs() < 1e-12);
+
+            for drifts in [&report.layers, &report.groups] {
+                assert_eq!(drifts.iter().map(|d| d.numel).sum::<usize>(), a.len());
+                assert!((share_sum(drifts, |d| d.squared_error_share) - 1.0).abs() < 1e-9);
+                assert!((share_sum(drifts, |d| d.cosine_error_share) - 1.0).abs() < 1e-9);
+            }
+            let mut groups: Vec<&str> = report.groups.iter().map(|g| &*g.component).collect();
+            groups.sort_unstable();
+            assert_eq!(groups, ["embeddings", "encoder", "pooler"]);
+        }
+
+        // Nothing changed: no error, and no shares either.
+        let same = model.layer_drift(EvalVariant::Fp32, &cfg).unwrap();
+        assert_eq!((same.cosine_similarity, same.rmse), (1.0, 0.0));
+        assert_eq!(share_sum(&same.layers, |d| d.squared_error_share), 0.0);
+        assert_eq!(share_sum(&same.layers, |d| d.cosine_error_share), 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layer_drift_groups_tensor_names() {
+        for (name, component) in [
+            ("embeddings.word_embeddings.weight", "embeddings"),
+            ("bert.embeddings.LayerNorm.bias", "embeddings"),
+            (
+                "encoder.layer.11.attention.self.key.weight",
+                "encoder.layer.11",
+            ),
+            (
+                "bert.encoder.layer.2.output.dense.weight",
+                "encoder.layer.2",
+            ),
+            ("pooler.dense.weight", "pooler"),
+            ("cls.predictions.bias", "other"),
+        ] {
+            assert_eq!(bert_component(name), component, "{name}");
+        }
+    }
+
+    #[test]
+    fn layer_drift_rejects_weights_that_do_not_match() {
+        let map = |name: &str, values: &[f32]| {
+            let tensor = Tensor::from_vec(values.to_vec(), values.len(), &Device::Cpu).unwrap();
+            HashMap::from([(name.to_string(), tensor)])
+        };
+        let base = map("pooler.dense.bias", &[1.0, 2.0]);
+        for (candidate, message) in [
+            (HashMap::new(), "missing in the candidate"),
+            (map("pooler.dense.bias", &[1.0]), "differs in shape or type"),
+            (
+                map("pooler.dense.bias", &[1.0, f32::NAN]),
+                "contains NaN or infinite values",
+            ),
+        ] {
+            let err = attribute_layer_drift(&base, &candidate).unwrap_err();
+            assert!(err.contains("'pooler.dense.bias'"), "{err}");
+            assert!(err.contains(message), "{err}");
+        }
+        let err = attribute_layer_drift(&HashMap::new(), &base).unwrap_err();
+        assert!(err.contains("missing in the baseline"), "{err}");
     }
 }
