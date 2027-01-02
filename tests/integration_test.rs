@@ -4187,3 +4187,133 @@ fn test_cli_keep_fp16_flag_and_validation() {
         .unwrap();
     assert_eq!(bad_gguf.status.code(), Some(2));
 }
+
+#[test]
+fn test_cli_inspect_sort_and_top() {
+    let dir = TempDir::new("crushml_cli_inspect_sort_top");
+    let model = dir.path().join("model.safetensors");
+    let tensors = [
+        // 16 params, 64 bytes (largest byte size, fewer params than z_i8)
+        TensorData::from_f32("b_f32", vec![4, 4], &[0.5; 16]),
+        // 24 params, 24 bytes (most params, smallest non-zero byte size)
+        TensorData {
+            name: "z_i8".into(),
+            dtype: DType::I8,
+            shape: vec![24],
+            raw: vec![0u8; 24],
+        },
+        // 16 params, 32 bytes (ties params with b_f32, broken by bytes desc)
+        TensorData {
+            name: "a_f16".into(),
+            dtype: DType::F16,
+            shape: vec![16],
+            raw: vec![0u8; 32],
+        },
+    ];
+    write_safetensors(&model, &tensors, None).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_crushml");
+    let run_names = |extra: &[&str]| -> (serde_json::Value, Vec<String>) {
+        let out = Command::new(bin)
+            .args(["inspect"])
+            .arg(&model)
+            .arg("--json")
+            .args(extra)
+            .output()
+            .expect("run crushml inspect");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let names = summary["top_tensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        (summary, names)
+    };
+
+    // Full checkpoint aggregates are preserved across every sort/top combination.
+    let check_totals = |summary: &serde_json::Value| {
+        assert_eq!(summary["tensor_count"], 3);
+        assert_eq!(summary["total_params"], 16 + 24 + 16);
+        assert_eq!(summary["total_bytes"], 64 + 24 + 32);
+        assert_eq!(summary["dtype_totals"].as_array().unwrap().len(), 3);
+    };
+
+    let (summary, names) = run_names(&["--sort", "size"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["b_f32", "a_f16", "z_i8"]);
+
+    let (summary, names) = run_names(&["--sort", "params"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["z_i8", "b_f32", "a_f16"]);
+
+    let (summary, names) = run_names(&["--sort", "name"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["a_f16", "b_f32", "z_i8"]);
+
+    let (summary, names) = run_names(&["--sort", "params", "--top", "2"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["z_i8", "b_f32"]);
+
+    let (summary, names) = run_names(&["--top", "0"]);
+    check_totals(&summary);
+    assert!(names.is_empty());
+
+    let (summary, names) = run_names(&["--sort", "name", "--top", "100"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["a_f16", "b_f32", "z_i8"]);
+
+    // Text output reflects sort heading and truncation.
+    let text_params = Command::new(bin)
+        .args(["inspect"])
+        .arg(&model)
+        .args(["--sort", "params", "--top", "1"])
+        .output()
+        .expect("run crushml inspect text --sort params --top 1");
+    assert!(text_params.status.success());
+    let stdout = String::from_utf8(text_params.stdout).unwrap();
+    assert!(
+        stdout.contains("Tensors sorted by params (1 of 3):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("z_i8"), "{stdout}");
+    assert!(!stdout.contains("b_f32"), "{stdout}");
+    assert!(!stdout.contains("a_f16"), "{stdout}");
+
+    let text_name = Command::new(bin)
+        .args(["inspect"])
+        .arg(&model)
+        .args(["--sort", "name", "--top", "1"])
+        .output()
+        .expect("run crushml inspect text --sort name --top 1");
+    assert!(text_name.status.success());
+    let stdout = String::from_utf8(text_name.stdout).unwrap();
+    assert!(
+        stdout.contains("Tensors sorted by name (1 of 3):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("a_f16"), "{stdout}");
+    assert!(!stdout.contains("b_f32"), "{stdout}");
+    assert!(!stdout.contains("z_i8"), "{stdout}");
+
+    // Invalid flag values rejected by clap with exit code 2.
+    for args in [
+        &["--sort", "bogus"][..],
+        &["--top", "notanumber"][..],
+        &["--top", "-1"][..],
+    ] {
+        let bad = Command::new(bin)
+            .args(["inspect"])
+            .arg(&model)
+            .args(args)
+            .output()
+            .expect("run crushml inspect with invalid flags");
+        assert_eq!(bad.status.code(), Some(2), "args={args:?}");
+        assert!(bad.stdout.is_empty(), "args={args:?}");
+    }
+}

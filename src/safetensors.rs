@@ -850,6 +850,18 @@ pub fn write_safetensors(
 /// Default number of largest tensors returned by [`inspect_safetensors`].
 pub const DEFAULT_INSPECT_TOP_TENSORS: usize = 10;
 
+/// Sort order for tensors returned by [`inspect_safetensors_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InspectSort {
+    /// Largest byte size first (name ascending on ties).
+    #[default]
+    Size,
+    /// Largest parameter count first (byte size descending, name ascending on ties).
+    Params,
+    /// Lexicographical tensor name order (ascending).
+    Name,
+}
+
 /// Aggregate tensor count, parameters, and byte footprint for one data type.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DTypeSummary {
@@ -881,6 +893,18 @@ pub struct CheckpointSummary {
 
 /// Inspect checkpoint metadata and tensor headers without reading weight payloads.
 pub fn inspect_safetensors(path: &Path) -> Result<CheckpointSummary, String> {
+    inspect_safetensors_with_options(path, InspectSort::Size, DEFAULT_INSPECT_TOP_TENSORS)
+}
+
+/// Inspect checkpoint metadata and tensor headers with custom sorting and truncation.
+///
+/// Full-checkpoint aggregates (`tensor_count`, `total_params`, `total_bytes`, and
+/// `dtype_totals`) are always computed across every tensor regardless of `top`.
+pub fn inspect_safetensors_with_options(
+    path: &Path,
+    sort: InspectSort,
+    top: usize,
+) -> Result<CheckpointSummary, String> {
     let reader = CheckpointReader::open(path)?;
     let mut total_params = 0u64;
     let mut total_bytes = 0u64;
@@ -941,8 +965,23 @@ pub fn inspect_safetensors(path: &Path) -> Result<CheckpointSummary, String> {
         .collect();
     dtype_totals.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.dtype.cmp(&b.dtype)));
 
-    tensors.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
-    tensors.truncate(DEFAULT_INSPECT_TOP_TENSORS);
+    match sort {
+        InspectSort::Size => {
+            tensors.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        }
+        InspectSort::Params => {
+            tensors.sort_by(|a, b| {
+                b.params
+                    .cmp(&a.params)
+                    .then_with(|| b.bytes.cmp(&a.bytes))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        InspectSort::Name => {
+            tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+    }
+    tensors.truncate(top);
 
     Ok(CheckpointSummary {
         tensor_count: reader.tensors.len(),

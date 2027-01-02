@@ -23,7 +23,9 @@ use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crushml::safetensors::{inspect_safetensors, CheckpointSummary};
+use crushml::safetensors::{
+    inspect_safetensors_with_options, CheckpointSummary, InspectSort, DEFAULT_INSPECT_TOP_TENSORS,
+};
 use crushml::server::{serve_dashboard, serve_dashboard_with_output};
 
 #[derive(Parser)]
@@ -56,6 +58,24 @@ enum Language {
     Rs,
     Ts,
     Py,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum InspectSortArg {
+    #[default]
+    Size,
+    Params,
+    Name,
+}
+
+impl From<InspectSortArg> for InspectSort {
+    fn from(value: InspectSortArg) -> Self {
+        match value {
+            InspectSortArg::Size => InspectSort::Size,
+            InspectSortArg::Params => InspectSort::Params,
+            InspectSortArg::Name => InspectSort::Name,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -180,6 +200,12 @@ enum Commands {
     Inspect {
         /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json.
         model_path: PathBuf,
+        /// Sort order for displayed tensors.
+        #[arg(long, value_enum, default_value_t = InspectSortArg::Size)]
+        sort: InspectSortArg,
+        /// Maximum number of tensors to display.
+        #[arg(long, default_value_t = DEFAULT_INSPECT_TOP_TENSORS, value_name = "N")]
+        top: usize,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -270,7 +296,7 @@ fn format_shape(shape: &[usize]) -> String {
     format!("[{}]", dims.join(", "))
 }
 
-fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary) {
+fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary, sort: InspectSort) {
     println!("crushml inspect — {}", model_path.display());
     println!(
         "Tensors: {} | Params: {} ({}) | Size: {} ({} bytes)",
@@ -303,8 +329,13 @@ fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary) {
     }
 
     println!();
+    let heading = match sort {
+        InspectSort::Size => "Top largest tensors",
+        InspectSort::Params => "Tensors sorted by params",
+        InspectSort::Name => "Tensors sorted by name",
+    };
     println!(
-        "Top largest tensors ({} of {}):",
+        "{heading} ({} of {}):",
         summary.top_tensors.len(),
         summary.tensor_count
     );
@@ -1109,18 +1140,25 @@ fn main() {
                 process::exit(1);
             }
         },
-        Commands::Inspect { model_path, json } => {
-            let summary = inspect_safetensors(&model_path).unwrap_or_else(|e| {
-                eprintln!("Error: {e}");
-                process::exit(1);
-            });
+        Commands::Inspect {
+            model_path,
+            sort,
+            top,
+            json,
+        } => {
+            let sort = InspectSort::from(sort);
+            let summary =
+                inspect_safetensors_with_options(&model_path, sort, top).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&summary).expect("serialize inspect summary")
                 );
             } else {
-                print_inspect_text(&model_path, &summary);
+                print_inspect_text(&model_path, &summary, sort);
             }
         }
         Commands::Diff {
