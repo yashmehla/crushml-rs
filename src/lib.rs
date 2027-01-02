@@ -14,6 +14,8 @@ pub mod codegen;
 pub mod dequant;
 pub mod diff;
 pub mod engine;
+#[cfg(feature = "eval")]
+pub mod eval;
 pub mod gguf_reader;
 pub mod quantize;
 pub mod safetensors;

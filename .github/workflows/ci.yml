@@ -27,5 +27,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --verbose
+      - name: Run clippy (--features eval)
+        run: cargo clippy --all-targets --features eval -- -D warnings
+      - name: Run tests (--features eval)
+        run: cargo test --features eval --verbose
       - name: Smoke test CLI demo
         run: cargo run -- run --demo --json
