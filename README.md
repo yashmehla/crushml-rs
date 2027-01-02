@@ -209,7 +209,7 @@ crushml run model.safetensors --min-sqnr 30
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR] [--overwrite]` | Regenerate loaders for a saved run. Existing files are replaced only with `--overwrite`. |
 | `crushml inspect <MODEL_PATH> [--strict] [--json]` | Summarize checkpoint headers; optionally scan for non-finite values and empty tensors. |
-| `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints or two `.onnx` models tensor by tensor. |
+| `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints, two `.gguf` files, or two `.onnx` models tensor by tensor. |
 | `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
 | `crushml dequant <INPUT> -o <OUTPUT> [--strip-metadata]` | Reconstruct F32 weights. Metadata is preserved by default; `--strip-metadata` drops only keys starting with `crushml_`. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
