@@ -9,8 +9,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::codegen::{generate_rust_snippet, generate_ts_web_snippet};
+use crate::codegen::{
+    generate_onnx_rust_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
+    generate_ts_web_snippet,
+};
 use crate::gguf::{write_gguf, GgufQuantization};
+use crate::onnx::{self, Precision};
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int4_packed_with_clip_search,
@@ -729,6 +733,9 @@ fn write_quantized(
 
 /// Execute the Rust quantization & benchmarking sweep using the default streaming reader.
 pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
+    if let Some(p) = onnx_input(config) {
+        return run_crush_onnx(config, p);
+    }
     let (source_label, baseline_model_path, source) = if config.demo {
         (
             "demo_mlp_safetensors (64-256-128-8)".to_string(),
@@ -761,6 +768,9 @@ pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
 pub unsafe fn run_crush_mmap(config: &CrushConfig) -> Result<CrushResult, String> {
     if config.demo {
         return Err("--mmap cannot be used with --demo".into());
+    }
+    if onnx_input(config).is_some() {
+        return Err("--mmap is not supported for .onnx input".into());
     }
     let p = config
         .model_path
@@ -996,14 +1006,12 @@ fn run_crush_with_source(
         })
         .collect::<Result<Vec<u64>, String>>()?;
 
-    let fp32_path = paths[FP32].clone();
     let fp32_bytes = sizes[FP32];
     let baseline_kb = round2(fp32_bytes as f64 / 1024.0);
 
     let base_preds: Vec<usize> = activations[FP32].iter().map(|l| argmax(l)).collect();
     let mut variants = Vec::new();
     let mut best_flips: Vec<FlipRecord> = Vec::new();
-    let mut variant_artifacts: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     for (variant, &(name, dtype_label, _)) in VARIANTS.iter().enumerate() {
         let kb = round2(sizes[variant] as f64 / 1024.0);
@@ -1048,8 +1056,7 @@ fn run_crush_with_source(
         if !flips.is_empty() && best_flips.is_empty() {
             best_flips = flips;
         }
-        let artifact_path = paths[variant].clone();
-        variant_artifacts.insert(name.to_string(), artifact_path.clone());
+        let artifact_path = &paths[variant];
         variants.push(VariantReport {
             variant: name.to_string(),
             dtype: dtype_label.to_string(),
@@ -1068,6 +1075,66 @@ fn run_crush_with_source(
         });
     }
 
+    write_run_outputs(
+        config,
+        RunSummary {
+            run_id,
+            run_dir,
+            source_label,
+            backend: "rust-safetensors",
+            int4_block_size: Some(int4_block_size),
+            total_params,
+            infos,
+            variants,
+            flips: best_flips,
+            notes: Vec::new(),
+        },
+        |filename, variant| {
+            (
+                generate_rust_snippet(filename, variant),
+                generate_ts_web_snippet(filename, &[1, in_dim]),
+            )
+        },
+    )
+}
+
+/// What a sweep measured, ready to be written out.
+struct RunSummary {
+    run_id: String,
+    run_dir: PathBuf,
+    source_label: String,
+    backend: &'static str,
+    int4_block_size: Option<usize>,
+    total_params: usize,
+    infos: Vec<TensorInfo>,
+    /// The baseline comes first.
+    variants: Vec<VariantReport>,
+    flips: Vec<FlipRecord>,
+    /// Extra lines for `report.md`.
+    notes: Vec<String>,
+}
+
+/// Pick the recommended variant, then write the snippets, `results.json` and `report.md`.
+/// `snippets` returns the Rust and TypeScript source for an artifact file name and variant.
+fn write_run_outputs(
+    config: &CrushConfig,
+    summary: RunSummary,
+    snippets: impl FnOnce(&str, &str) -> (String, String),
+) -> Result<CrushResult, String> {
+    let RunSummary {
+        run_id,
+        run_dir,
+        source_label,
+        backend,
+        int4_block_size,
+        total_params,
+        infos,
+        variants,
+        flips,
+        notes,
+    } = summary;
+    let baseline_kb = variants[0].size_kb;
+
     let best = variants
         .iter()
         .filter(|v| (1.0 - v.cosine_sim) <= config.max_cosine_drop)
@@ -1079,10 +1146,7 @@ fn run_crush_with_source(
         .unwrap_or(&variants[0])
         .clone();
 
-    let best_artifact = variant_artifacts
-        .get(&best.variant)
-        .cloned()
-        .unwrap_or(fp32_path);
+    let best_artifact = PathBuf::from(&best.artifact);
     let best_filename = best_artifact
         .file_name()
         .and_then(|s| s.to_str())
@@ -1090,14 +1154,9 @@ fn run_crush_with_source(
 
     let rs_path = run_dir.join("infer.rs");
     let ts_path = run_dir.join("infer.ts");
-    write_new_file(
-        &rs_path,
-        generate_rust_snippet(best_filename, &best.variant),
-    )?;
-    write_new_file(
-        &ts_path,
-        generate_ts_web_snippet(best_filename, &[1, in_dim]),
-    )?;
+    let (rs_source, ts_source) = snippets(best_filename, &best.variant);
+    write_new_file(&rs_path, rs_source)?;
+    write_new_file(&ts_path, ts_source)?;
 
     let ratio = round2(baseline_kb / best.size_kb.max(1e-6));
     let results_path = run_dir.join("results.json");
@@ -1106,9 +1165,9 @@ fn run_crush_with_source(
     let result = CrushResult {
         run_id,
         source_model: source_label,
-        backend: "rust-safetensors".to_string(),
+        backend: backend.to_string(),
         rayon_threads: Some(rayon::current_num_threads()),
-        int4_block_size: Some(int4_block_size),
+        int4_block_size,
         tensor_count: infos.len(),
         total_params,
         recommended_variant: best.variant.clone(),
@@ -1116,7 +1175,7 @@ fn run_crush_with_source(
         best_size_kb: best.size_kb,
         compression_ratio: ratio,
         variants,
-        flips: best_flips,
+        flips,
         output_dir: run_dir.display().to_string(),
         best_artifact_path: best_artifact.display().to_string(),
         rust_snippet_path: rs_path.display().to_string(),
@@ -1172,11 +1231,173 @@ fn run_crush_with_source(
     }
     md.push(String::new());
     md.push("SQNR is N/A when the signal or error energy is zero, or when the comparison is unavailable. RMSE is zero for exact finite reconstruction.".to_string());
+    if !notes.is_empty() {
+        md.push(String::new());
+        md.extend(notes);
+    }
     append_dtype_breakdown_md(&mut md, &infos);
     append_top_tensors_md(&mut md, &infos, 5);
     write_new_file(&report_path, md.join("\n"))?;
 
     Ok(result)
+}
+
+/// Whether a path names an ONNX model.
+pub fn is_onnx_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+}
+
+fn onnx_input(config: &CrushConfig) -> Option<&Path> {
+    config
+        .model_path
+        .as_deref()
+        .filter(|p| !config.demo && is_onnx_path(p))
+}
+
+/// The sweep for `.onnx` input: FP16 and INT8 QDQ models, measured on the weights
+/// decoded back from each written model.
+fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, String> {
+    if config.int4_clip_search || config.int4_block_size != INT4_BLOCK_SIZE {
+        return Err("INT4 options are not supported for .onnx input".into());
+    }
+    let model = onnx::read_model_file(path)?;
+    let initializers = onnx::read_initializers(&model)?;
+
+    // Drift is measured over the weights a variant may rewrite. Everything else is
+    // copied unchanged and would only dilute the numbers.
+    let weights: Vec<(&str, &[f32])> = initializers
+        .iter()
+        .filter(|t| t.quantizable)
+        .filter_map(|t| Some((t.name.as_str(), t.values.as_deref()?)))
+        .collect();
+    if weights.is_empty() {
+        return Err("The model has no quantizable weight initializers.".into());
+    }
+
+    let (run_id, run_dir) = create_run_dir(&config.output_dir)?;
+    let run_dir = normalize_path(&run_dir);
+    let mut variants = Vec::new();
+    let mut notes = Vec::new();
+    let mut baseline_kb = 0.0;
+
+    let half_only = initializers
+        .iter()
+        .filter(|t| t.quantizable)
+        .all(|t| t.data_type == onnx::FLOAT16);
+    for (name, dtype_label, precision) in [
+        ("fp32_baseline", if half_only { "F16" } else { "F32" }, None),
+        ("fp16", "F16", Some(Precision::Fp16)),
+        ("int8_tensor", "I8", Some(Precision::Int8Tensor)),
+        ("int8_channel", "I8", Some(Precision::Int8Channel)),
+    ] {
+        let (artifact, bytes) = match precision {
+            None => (baseline_path(path), None),
+            Some(precision) => match onnx::quantize_model(&model, precision) {
+                Ok(bytes) => {
+                    let artifact = run_dir.join(format!("model_{name}.onnx"));
+                    write_new_file(&artifact, &bytes)?;
+                    (artifact, Some(bytes))
+                }
+                Err(e) => {
+                    eprintln!("Warning: skipping {name}: {e}");
+                    notes.push(format!("Skipped `{name}`: {e}"));
+                    continue;
+                }
+            },
+        };
+        let bytes = bytes.as_deref().unwrap_or(&model);
+
+        let decoded = onnx::read_weights(bytes)?;
+        let mut drift = Drift::default();
+        for &(weight, base) in &weights {
+            let recon = decoded
+                .get(weight)
+                .filter(|recon| recon.len() == base.len())
+                .ok_or_else(|| format!("{name} output lost weight '{weight}'"))?;
+            drift.add(base, recon);
+        }
+        // Without a runtime, latency is the time to decode the weights.
+        let mut times = [0.0_f64; LATENCY_RUNS];
+        add_latency(&mut times, || {
+            std::hint::black_box(onnx::read_weights(bytes).ok());
+        });
+        times.sort_by(f64::total_cmp);
+
+        let kb = round2(bytes.len() as f64 / 1024.0);
+        if precision.is_none() {
+            baseline_kb = kb;
+        }
+        variants.push(VariantReport {
+            variant: name.to_string(),
+            dtype: dtype_label.to_string(),
+            size_kb: kb,
+            size_reduction_pct: round2((1.0 - (kb / baseline_kb.max(1e-6))) * 100.0),
+            accuracy: None,
+            accuracy_delta: None,
+            cosine_sim: round6(drift.cosine()),
+            sqnr_db: sqnr_from_energies(drift.norm_base, drift.error_energy),
+            rmse: rmse_from_energy(drift.error_energy, drift.sample_count),
+            max_abs_diff: round6(drift.max_abs_diff),
+            flipped_samples: 0,
+            p50_ms: round4(times[LATENCY_RUNS / 2]),
+            p95_ms: round4(times[LATENCY_RUNS - 1]),
+            artifact: artifact.display().to_string(),
+        });
+    }
+
+    let infos: Vec<TensorInfo> = initializers
+        .iter()
+        .filter_map(|t| {
+            let (dtype, width) = match t.data_type {
+                onnx::FLOAT => (DType::F32, 4),
+                onnx::FLOAT16 => (DType::F16, 2),
+                onnx::INT8 => (DType::I8, 1),
+                2 => (DType::U8, 1),
+                6 => (DType::I32, 4),
+                7 => (DType::I64, 8),
+                9 => (DType::BOOL, 1),
+                11 => (DType::F64, 8),
+                _ => return None,
+            };
+            let count: usize = t.dims.iter().product();
+            Some(TensorInfo::new(
+                &t.name,
+                dtype,
+                t.dims.clone(),
+                count.saturating_mul(width),
+            ))
+        })
+        .collect();
+    let total_params = infos.iter().fold(0usize, |total, t| {
+        total.saturating_add(t.shape.iter().product())
+    });
+    notes.push(
+        "Metrics cover the rank-2+ float weights. Accuracy is not measured for `.onnx` input."
+            .to_string(),
+    );
+
+    write_run_outputs(
+        config,
+        RunSummary {
+            run_id,
+            run_dir,
+            source_label: normalize_path(path).display().to_string(),
+            backend: "rust-onnx",
+            int4_block_size: None,
+            total_params,
+            infos,
+            variants,
+            flips: Vec::new(),
+            notes,
+        },
+        |filename, variant| {
+            (
+                generate_onnx_rust_snippet(filename, variant),
+                generate_ts_bundle_snippet(filename),
+            )
+        },
+    )
 }
 
 /// Exported GGUF artifact information.
@@ -1308,6 +1529,9 @@ pub fn run_gguf_export_with_types(
     quantizations: &[GgufQuantization],
 ) -> Result<GgufExportResult, String> {
     validate_gguf_quantizations(quantizations)?;
+    if onnx_input(config).is_some() {
+        return Err("GGUF export is not supported for .onnx input".into());
+    }
 
     let (source_model, tensors) = if config.demo {
         (

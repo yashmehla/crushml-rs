@@ -8,12 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use crushml::codegen::{
-    generate_python_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
+    generate_onnx_python_snippet, generate_onnx_rust_snippet, generate_python_snippet,
+    generate_rust_snippet, generate_ts_bundle_snippet,
 };
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{
-    format_bytes_kb, format_params, parse_gguf_types, quantize_checkpoint, run_crush,
+    format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, quantize_checkpoint, run_crush,
     run_crush_mmap, run_gguf_export, run_gguf_export_with_types, validate_int4_block_size,
     CrushConfig, INT4_BLOCK_SIZE,
 };
@@ -93,9 +94,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Quantize a .safetensors model (or --demo) across FP32, FP16, INT8, and INT4.
+    /// Quantize a .safetensors model (or --demo) across FP32, FP16, INT8, and INT4, or an .onnx model.
     Run {
-        /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json (omit when passing --demo).
+        /// Path to a .safetensors file, a sharded checkpoint directory, its .index.json, or an .onnx model (omit when passing --demo).
         model_path: Option<PathBuf>,
         /// Output directory for compressed artifacts and reports.
         #[arg(short, long, default_value = ".crushml")]
@@ -602,6 +603,7 @@ fn bundle(
         return Err("Invalid variant or artifact filename".into());
     }
 
+    let onnx = is_onnx_path(Path::new(artifact));
     let languages = [Language::Rs, Language::Ts, Language::Py];
     let targets = lang
         .as_ref()
@@ -610,8 +612,11 @@ fn bundle(
     let mut files = Vec::new();
     for target in targets {
         let (filename, source) = match target {
+            Language::Rs if onnx => ("infer.rs", generate_onnx_rust_snippet(artifact, name)),
+            Language::Py if onnx => ("infer.py", generate_onnx_python_snippet(artifact)),
             Language::Rs => ("infer.rs", generate_rust_snippet(artifact, name)),
             Language::Py => ("infer.py", generate_python_snippet(artifact)),
+            Language::Ts if onnx => ("infer.ts", generate_ts_bundle_snippet(artifact)),
             Language::Ts => {
                 // ONNX Runtime Web requires a separately exported ONNX graph.
                 let stem = artifact.strip_suffix(".safetensors").unwrap_or(artifact);

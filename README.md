@@ -292,6 +292,20 @@ cargo run --features hf -- run hf://org/repo
   structurally validate the `.safetensors` header before publishing. Structural validation
   is not cryptographic integrity verification.
 
+## ONNX models
+
+```bash
+crushml run model.onnx
+```
+
+Writes `model_fp16.onnx`, `model_int8_tensor.onnx` and `model_int8_channel.onnx` next to `results.json` and `report.md`, using a pure-Rust protobuf reader and writer.
+
+- `FP16` stores the weights as `FLOAT16` and casts them back with `Cast` (opset 9+).
+- `INT8` is weight-only QDQ: `INT8` weights read through `DequantizeLinear` (opset 10+ per tensor, 13+ per channel, along axis 0). Activations are not quantized, so no `QuantizeLinear` nodes are added.
+- Only finite `FLOAT`/`FLOAT16` initializers of rank 2 or higher are rewritten. Biases, scalars, graph inputs, `Constant` nodes and subgraph initializers stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
+- A variant the model cannot support is skipped with a warning. Models before IR version 4, and models with external data files, are not supported.
+- The metrics compare the rewritten weights with the originals, decoded from each written file. Accuracy is not measured, and the INT4, `--mmap` and GGUF options do not apply.
+
 ## Regenerate loaders from a saved run
 
 ```bash

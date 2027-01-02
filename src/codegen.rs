@@ -19,6 +19,37 @@ fn main() -> Result<(), String> {{
     )
 }
 
+/// Generate a Rust snippet that lists the weights of an `.onnx` model.
+pub fn generate_onnx_rust_snippet(artifact_filename: &str, variant: &str) -> String {
+    format!(
+        r#"//! Rust weight reader for `{artifact_filename}` ({variant})
+use crushml::onnx::{{read_initializers, read_model_file}};
+use std::path::Path;
+
+fn main() -> Result<(), String> {{
+    let model = read_model_file(Path::new("{artifact_filename}"))?;
+    for t in read_initializers(&model)? {{
+        println!("{{}} [type {{}}] shape={{:?}}", t.name, t.data_type, t.dims);
+    }}
+    Ok(())
+}}
+"#
+    )
+}
+
+/// Load a local `.onnx` artifact with ONNX Runtime.
+pub fn generate_onnx_python_snippet(artifact_filename: &str) -> String {
+    format!(
+        r#"# pip install onnxruntime
+import onnxruntime as ort
+
+session = ort.InferenceSession("{artifact_filename}")
+for tensor in session.get_inputs():
+    print(tensor.name, tensor.type, tensor.shape)
+"#
+    )
+}
+
 /// Generate a browser / Next.js inference snippet using `onnxruntime-web` (WebGPU + WASM fallback).
 pub fn generate_ts_web_snippet(artifact_filename: &str, input_shape: &[usize]) -> String {
     let dims = input_shape
