@@ -751,6 +751,150 @@ fn test_diff_compares_decodable_integer_values() {
 }
 
 #[test]
+fn test_diff_compares_matching_non_float_tensors() {
+    let baseline = [
+        TensorData {
+            name: "a_bool_match".into(),
+            dtype: DType::BOOL,
+            shape: vec![2],
+            raw: vec![0, 1],
+        },
+        TensorData {
+            name: "b_bool_diff".into(),
+            dtype: DType::BOOL,
+            shape: vec![2],
+            raw: vec![0, 1],
+        },
+        TensorData {
+            name: "c_i16_diff".into(),
+            dtype: DType::I16,
+            shape: vec![2],
+            raw: [(-300_i16).to_le_bytes(), 12_i16.to_le_bytes()].concat(),
+        },
+        TensorData {
+            name: "d_i32_match".into(),
+            dtype: DType::I32,
+            shape: vec![2],
+            raw: [10_i32.to_le_bytes(), (-20_i32).to_le_bytes()].concat(),
+        },
+        TensorData {
+            name: "e_i64_diff".into(),
+            dtype: DType::I64,
+            shape: vec![2],
+            raw: [10_000_000_000_i64.to_le_bytes(), (-5_i64).to_le_bytes()].concat(),
+        },
+        TensorData {
+            name: "f_u16_diff".into(),
+            dtype: DType::U16,
+            shape: vec![1],
+            raw: 100_u16.to_le_bytes().to_vec(),
+        },
+        TensorData {
+            name: "g_u32_match".into(),
+            dtype: DType::U32,
+            shape: vec![1],
+            raw: 42_u32.to_le_bytes().to_vec(),
+        },
+        TensorData {
+            name: "h_u64_diff".into(),
+            dtype: DType::U64,
+            shape: vec![1],
+            raw: 1_000_000_000_000_u64.to_le_bytes().to_vec(),
+        },
+        TensorData {
+            name: "i_empty_i64".into(),
+            dtype: DType::I64,
+            shape: vec![0],
+            raw: Vec::new(),
+        },
+    ];
+    let candidate = [
+        TensorData {
+            name: "a_bool_match".into(),
+            dtype: DType::BOOL,
+            shape: vec![2],
+            raw: vec![0, 2],
+        },
+        TensorData {
+            name: "b_bool_diff".into(),
+            dtype: DType::BOOL,
+            shape: vec![2],
+            raw: vec![1, 1],
+        },
+        TensorData {
+            name: "c_i16_diff".into(),
+            dtype: DType::I16,
+            shape: vec![2],
+            raw: [(-295_i16).to_le_bytes(), 12_i16.to_le_bytes()].concat(),
+        },
+        baseline[3].clone(),
+        TensorData {
+            name: "e_i64_diff".into(),
+            dtype: DType::I64,
+            shape: vec![2],
+            raw: [10_000_000_003_i64.to_le_bytes(), (-5_i64).to_le_bytes()].concat(),
+        },
+        TensorData {
+            name: "f_u16_diff".into(),
+            dtype: DType::U16,
+            shape: vec![1],
+            raw: 109_u16.to_le_bytes().to_vec(),
+        },
+        baseline[6].clone(),
+        TensorData {
+            name: "h_u64_diff".into(),
+            dtype: DType::U64,
+            shape: vec![1],
+            raw: 1_000_000_000_007_u64.to_le_bytes().to_vec(),
+        },
+        baseline[8].clone(),
+    ];
+
+    let json_output = run_diff(&baseline, &candidate, true);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(rows.len(), 9);
+
+    assert_eq!(rows[0]["exact_match"], true);
+    assert_eq!(rows[0]["reason"], "exact match (non-float)");
+    assert!(rows[0]["cosine_similarity"].is_null());
+    assert!(rows[0]["max_abs_diff"].is_null());
+
+    assert_eq!(rows[1]["exact_match"], false);
+    assert_eq!(rows[1]["reason"], "values differ (non-float)");
+    assert!(rows[1]["max_abs_diff"].is_null());
+
+    assert_eq!(rows[2]["exact_match"], false);
+    assert_eq!(rows[2]["max_abs_diff"], 5.0);
+    assert_eq!(rows[2]["reason"], "values differ (non-float)");
+
+    assert_eq!(rows[3]["exact_match"], true);
+    assert_eq!(rows[3]["max_abs_diff"], 0.0);
+    assert_eq!(rows[3]["reason"], "exact match (non-float)");
+
+    assert_eq!(rows[4]["exact_match"], false);
+    assert_eq!(rows[4]["max_abs_diff"], 3.0);
+    assert_eq!(rows[4]["reason"], "values differ (non-float)");
+
+    assert_eq!(rows[5]["exact_match"], false);
+    assert_eq!(rows[5]["max_abs_diff"], 9.0);
+
+    assert_eq!(rows[6]["exact_match"], true);
+    assert_eq!(rows[6]["max_abs_diff"], 0.0);
+
+    assert_eq!(rows[7]["exact_match"], false);
+    assert_eq!(rows[7]["max_abs_diff"], 7.0);
+
+    assert!(rows[8]["exact_match"].is_null());
+    assert_eq!(rows[8]["reason"], "empty tensor");
+
+    let text_output = run_diff(&baseline, &candidate, false);
+    let table = String::from_utf8(text_output.stdout).unwrap();
+    assert!(table.contains("d_i32_match (exact match (non-float))"));
+    assert!(table.contains("e_i64_diff (values differ (non-float))"));
+    assert!(table.contains("3.00000e0"));
+}
+
+#[test]
 fn test_quantize_degenerate_shapes_fp16_int8_int4() {
     let cases: [(&str, Vec<usize>, Vec<f32>); 6] = [
         ("all_zero", vec![4, 4], vec![0.0; 16]),

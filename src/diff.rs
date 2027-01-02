@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::quantize::{cosine_terms, max_abs_diff};
-use crate::safetensors::{read_safetensors, TensorData};
+use crate::safetensors::{read_safetensors, DType, TensorData};
 
 /// One row of a checkpoint diff. Byte deltas are candidate minus baseline.
 #[derive(Debug, Serialize)]
@@ -19,6 +19,7 @@ pub struct TensorDiff {
     pub size_delta_bytes: i64,
     pub cosine_similarity: Option<f64>,
     pub max_abs_diff: Option<f64>,
+    pub exact_match: Option<bool>,
     pub reason: Option<&'static str>,
 }
 
@@ -39,6 +40,18 @@ pub fn diff_checkpoints(baseline: &Path, candidate: &Path) -> Result<Vec<TensorD
         .collect())
 }
 
+enum Comparison {
+    Float {
+        cosine: Option<f64>,
+        max_diff: f64,
+        exact_match: bool,
+    },
+    NonFloat {
+        max_diff: Option<f64>,
+        exact_match: bool,
+    },
+}
+
 fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) -> TensorDiff {
     let mut row = TensorDiff {
         name: name.to_owned(),
@@ -53,16 +66,34 @@ fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) ->
         size_delta_bytes: b.map_or(0, |t| t.raw.len() as i64) - a.map_or(0, |t| t.raw.len() as i64),
         cosine_similarity: None,
         max_abs_diff: None,
+        exact_match: None,
         reason: None,
     };
     if let (Some(a), Some(b)) = (a, b) {
         match compare_values(a, b) {
-            Ok((cosine, max_diff)) => {
+            Ok(Comparison::Float {
+                cosine,
+                max_diff,
+                exact_match,
+            }) => {
                 row.cosine_similarity = cosine;
                 row.max_abs_diff = Some(max_diff);
+                row.exact_match = Some(exact_match);
                 if cosine.is_none() {
                     row.reason = Some("cosine undefined for zero norm");
                 }
+            }
+            Ok(Comparison::NonFloat {
+                max_diff,
+                exact_match,
+            }) => {
+                row.max_abs_diff = max_diff;
+                row.exact_match = Some(exact_match);
+                row.reason = Some(if exact_match {
+                    "exact match (non-float)"
+                } else {
+                    "values differ (non-float)"
+                });
             }
             Err(reason) => row.reason = Some(reason),
         }
@@ -70,7 +101,70 @@ fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) ->
     row
 }
 
-fn compare_values(a: &TensorData, b: &TensorData) -> Result<(Option<f64>, f64), &'static str> {
+fn is_exact_non_float(dtype: &DType) -> bool {
+    matches!(
+        dtype,
+        DType::I64 | DType::I32 | DType::I16 | DType::U64 | DType::U32 | DType::U16 | DType::BOOL
+    )
+}
+
+fn int_max_abs_diff<const N: usize, F>(a: &[u8], b: &[u8], abs_diff: F) -> (bool, f64)
+where
+    F: Fn([u8; N], [u8; N]) -> u64,
+{
+    let mut identical = true;
+    let mut max_diff = 0_u64;
+    for (ca, cb) in a.chunks_exact(N).zip(b.chunks_exact(N)) {
+        let ba: [u8; N] = ca.try_into().expect("chunk matches element width");
+        let bb: [u8; N] = cb.try_into().expect("chunk matches element width");
+        if ba != bb {
+            identical = false;
+            max_diff = max_diff.max(abs_diff(ba, bb));
+        }
+    }
+    (identical, max_diff as f64)
+}
+
+fn compare_non_float(a: &TensorData, b: &TensorData) -> Comparison {
+    if a.dtype == DType::BOOL {
+        let identical = a
+            .raw
+            .iter()
+            .zip(&b.raw)
+            .all(|(&x, &y)| (x != 0) == (y != 0));
+        return Comparison::NonFloat {
+            max_diff: None,
+            exact_match: identical,
+        };
+    }
+    let (exact_match, max_diff) = match a.dtype {
+        DType::I16 => int_max_abs_diff::<2, _>(&a.raw, &b.raw, |x, y| {
+            u64::from(i16::from_le_bytes(x).abs_diff(i16::from_le_bytes(y)))
+        }),
+        DType::U16 => int_max_abs_diff::<2, _>(&a.raw, &b.raw, |x, y| {
+            u64::from(u16::from_le_bytes(x).abs_diff(u16::from_le_bytes(y)))
+        }),
+        DType::I32 => int_max_abs_diff::<4, _>(&a.raw, &b.raw, |x, y| {
+            u64::from(i32::from_le_bytes(x).abs_diff(i32::from_le_bytes(y)))
+        }),
+        DType::U32 => int_max_abs_diff::<4, _>(&a.raw, &b.raw, |x, y| {
+            u64::from(u32::from_le_bytes(x).abs_diff(u32::from_le_bytes(y)))
+        }),
+        DType::I64 => int_max_abs_diff::<8, _>(&a.raw, &b.raw, |x, y| {
+            i64::from_le_bytes(x).abs_diff(i64::from_le_bytes(y))
+        }),
+        DType::U64 => int_max_abs_diff::<8, _>(&a.raw, &b.raw, |x, y| {
+            u64::from_le_bytes(x).abs_diff(u64::from_le_bytes(y))
+        }),
+        _ => unreachable!("non-float dtype was pre-checked"),
+    };
+    Comparison::NonFloat {
+        max_diff: Some(max_diff),
+        exact_match,
+    }
+}
+
+fn compare_values(a: &TensorData, b: &TensorData) -> Result<Comparison, &'static str> {
     if a.shape != b.shape {
         return Err("shape mismatch");
     }
@@ -83,6 +177,12 @@ fn compare_values(a: &TensorData, b: &TensorData) -> Result<(Option<f64>, f64), 
         if expected != Some(tensor.raw.len()) {
             return Err("data length does not match shape");
         }
+    }
+    if a.dtype == b.dtype && is_exact_non_float(&a.dtype) {
+        if a.raw.is_empty() {
+            return Err("empty tensor");
+        }
+        return Ok(compare_non_float(a, b));
     }
     let x = a.to_f32().map_err(|_| "unsupported baseline dtype")?;
     let y = b.to_f32().map_err(|_| "unsupported candidate dtype")?;
@@ -99,5 +199,9 @@ fn compare_values(a: &TensorData, b: &TensorData) -> Result<(Option<f64>, f64), 
     } else {
         None
     };
-    Ok((cosine, max_abs_diff(&x, &y)))
+    Ok(Comparison::Float {
+        cosine,
+        max_diff: max_abs_diff(&x, &y),
+        exact_match: a.dtype == b.dtype && a.raw == b.raw,
+    })
 }

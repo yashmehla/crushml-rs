@@ -104,8 +104,11 @@ counting a missing tensor as zero bytes. JSON returns an array with one object p
 
 Metrics compare stored values decoded as `f32` for matching shapes (F64, F32, F16,
 BF16, I8 and U8). Integer values are compared directly, without applying scale
-tensors. Unavailable metrics appear as `N/A` (`null` in JSON), with a missing
-status or a reason. A zero norm leaves only cosine similarity undefined.
+tensors. Matching same-dtype non-float tensors (`I64`, `I32`, `I16`, `U64`, `U32`,
+`U16`, and `BOOL`) are compared for exact equality (and integer `max_abs_diff`)
+rather than failing as unsupported. Unavailable metrics appear as `N/A` (`null`
+in JSON), with a missing status or a reason. A zero norm leaves only cosine
+similarity undefined.
 
 ---
 
