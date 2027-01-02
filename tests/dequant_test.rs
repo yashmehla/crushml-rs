@@ -363,3 +363,376 @@ fn invalid_int4_shape_metadata_is_rejected() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #138: edge-case validation for scale handling and metadata preservation
+// ---------------------------------------------------------------------------
+
+fn i8_tensor(name: &str, shape: Vec<usize>, data: &[i8]) -> TensorData {
+    TensorData {
+        name: name.into(),
+        dtype: DType::I8,
+        shape,
+        raw: data.iter().map(|&v| v as u8).collect(),
+    }
+}
+
+fn u8_tensor(name: &str, raw: Vec<u8>) -> TensorData {
+    let len = raw.len();
+    TensorData {
+        name: name.into(),
+        dtype: DType::U8,
+        shape: vec![len],
+        raw,
+    }
+}
+
+fn by_name(tensors: &[TensorData]) -> BTreeMap<&str, &TensorData> {
+    tensors.iter().map(|t| (t.name.as_str(), t)).collect()
+}
+
+#[test]
+fn orphan_scale_tensors_pass_through_verbatim() {
+    let dir = temp_dir("orphan_scales");
+    let input = dir.join("orphans.safetensors");
+    let output = dir.join("restored.safetensors");
+
+    // `ghost.scale` has no `ghost` tensor at all; `plain.scale` belongs to an F32
+    // tensor, which is never quantized, so it must not be consumed either.
+    let ghost = TensorData::from_f32("ghost.scale", vec![2], &[0.25, 0.5]);
+    let plain = TensorData::from_f32("plain.scale", vec![1], &[3.0]);
+    let plain_base = TensorData::from_f32("plain", vec![3], &[1.0, 2.0, 3.0]);
+    let bare_scale = TensorData::from_f32(".scale", vec![1], &[7.0]);
+    let tensors = vec![
+        ghost.clone(),
+        plain_base.clone(),
+        plain.clone(),
+        bare_scale.clone(),
+    ];
+    write_safetensors(&input, &tensors, None).unwrap();
+
+    let summary = dequantize_safetensors(&input, &output, 32).unwrap();
+    assert_eq!(summary.input_tensors, 4);
+    assert_eq!(summary.output_tensors, 4);
+    assert_eq!(summary.passthrough, 4);
+    assert_eq!(summary.dequantized_int8 + summary.dequantized_int4, 0);
+
+    let restored = read_safetensors_with_metadata(&output).unwrap();
+    assert_eq!(restored.tensors.len(), 4);
+    for expected in [&ghost, &plain_base, &plain, &bare_scale] {
+        let got = restored
+            .tensors
+            .iter()
+            .find(|t| t.name == expected.name)
+            .unwrap_or_else(|| panic!("{} missing from output", expected.name));
+        assert_eq!(got.dtype, expected.dtype, "{} dtype", expected.name);
+        assert_eq!(got.shape, expected.shape, "{} shape", expected.name);
+        assert_eq!(got.raw, expected.raw, "{} bytes", expected.name);
+    }
+    let mut names: Vec<&str> = restored.tensors.iter().map(|t| t.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec![".scale", "ghost.scale", "plain", "plain.scale"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scales_stored_before_their_base_tensor_are_consumed() {
+    let dir = temp_dir("scale_first");
+    let input = dir.join("scale_first.safetensors");
+    let output = dir.join("restored.safetensors");
+
+    let int8_orig = sample_weights(64);
+    let int8_ch_orig = sample_weights(32);
+    let int4_orig = sample_weights(40);
+    let q8 = quantize_int8_symmetric(&int8_orig, &[8, 8], false);
+    let q8c = quantize_int8_symmetric(&int8_ch_orig, &[4, 8], true);
+    let q4 = quantize_int4_packed(&int4_orig, 32);
+
+    let tensors = vec![
+        TensorData::from_f32("a.scale", vec![q8.scales.len()], &q8.scales),
+        TensorData::from_f32("b.scale", vec![q8c.scales.len()], &q8c.scales),
+        TensorData::from_f32("c.scale", vec![q4.scales.len()], &q4.scales),
+        i8_tensor("a", vec![8, 8], &q8.data),
+        i8_tensor("b", vec![4, 8], &q8c.data),
+        u8_tensor("c", q4.packed.clone()),
+        // An orphan that also precedes everything else stays.
+        TensorData::from_f32("zz.scale", vec![1], &[1.5]),
+    ];
+    write_safetensors(&input, &tensors, None).unwrap();
+
+    let summary = dequantize_safetensors(&input, &output, 32).unwrap();
+    assert_eq!(summary.dequantized_int8, 2);
+    assert_eq!(summary.dequantized_int4, 1);
+    assert_eq!(summary.passthrough, 1);
+    assert_eq!(summary.output_tensors, 4);
+
+    let restored = read_safetensors_with_metadata(&output).unwrap();
+    let map = by_name(&restored.tensors);
+    for scale in ["a.scale", "b.scale", "c.scale"] {
+        assert!(!map.contains_key(scale), "{scale} should be consumed");
+    }
+    assert!(map.contains_key("zz.scale"));
+    for (name, orig, min_cos) in [
+        ("a", &int8_orig, 0.999),
+        ("b", &int8_ch_orig, 0.999),
+        ("c", &int4_orig, 0.98),
+    ] {
+        let t = map[name];
+        assert_eq!(t.dtype, DType::F32);
+        let vals = f32_from_raw(&t.raw);
+        assert_eq!(vals.len(), orig.len(), "{name} length");
+        assert!(cosine_similarity(orig, &vals) >= min_cos, "{name} fidelity");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mismatched_int8_scale_lengths_are_rejected() {
+    let dir = temp_dir("int8_bad_scales");
+    let output = dir.join("out.safetensors");
+    let q8 = quantize_int8_symmetric(&sample_weights(64), &[8, 8], true);
+
+    // Per-channel INT8 expects 1 scale or shape[0] = 8 scales; 3 and 0 are invalid.
+    for (label, scales) in [("three", vec![0.1f32, 0.2, 0.3]), ("zero", vec![])] {
+        let input = dir.join(format!("int8_{label}.safetensors"));
+        let tensors = vec![
+            i8_tensor("w", vec![8, 8], &q8.data),
+            TensorData::from_f32("w.scale", vec![scales.len()], &scales),
+        ];
+        write_safetensors(&input, &tensors, None).unwrap();
+        let err = dequantize_safetensors(&input, &output, 32).unwrap_err();
+        assert!(err.contains("'w'"), "error should name the tensor: {err}");
+        assert!(
+            err.contains(&format!("has {} scale(s)", scales.len())),
+            "unexpected error: {err}"
+        );
+        assert!(!output.exists(), "no output should be written on error");
+    }
+
+    // Scale stored before the base tensor is validated the same way.
+    let input = dir.join("int8_scale_first.safetensors");
+    let tensors = vec![
+        TensorData::from_f32("w.scale", vec![2], &[0.1, 0.2]),
+        i8_tensor("w", vec![8, 8], &q8.data),
+    ];
+    write_safetensors(&input, &tensors, None).unwrap();
+    let err = dequantize_safetensors(&input, &output, 32).unwrap_err();
+    assert!(err.contains("has 2 scale(s)"), "unexpected error: {err}");
+
+    // A 1D INT8 tensor cannot be per-channel: only a single scale is valid.
+    let input = dir.join("int8_1d.safetensors");
+    let q1 = quantize_int8_symmetric(&sample_weights(16), &[16], false);
+    let tensors = vec![
+        i8_tensor("v", vec![16], &q1.data),
+        TensorData::from_f32("v.scale", vec![2], &[0.1, 0.2]),
+    ];
+    write_safetensors(&input, &tensors, None).unwrap();
+    let err = dequantize_safetensors(&input, &output, 32).unwrap_err();
+    assert!(err.contains("'v'"), "unexpected error: {err}");
+
+    // Scale tensors must be F32.
+    let input = dir.join("int8_f16_scale.safetensors");
+    let tensors = vec![
+        i8_tensor("w", vec![8, 8], &q8.data),
+        TensorData {
+            name: "w.scale".into(),
+            dtype: DType::F16,
+            shape: vec![1],
+            raw: quantize_fp16_bytes(&[0.5]),
+        },
+    ];
+    write_safetensors(&input, &tensors, None).unwrap();
+    let err = dequantize_safetensors(&input, &output, 32).unwrap_err();
+    assert!(
+        err.contains("must have dtype F32"),
+        "unexpected error: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mismatched_fp16_byte_lengths_are_rejected() {
+    let dir = temp_dir("fp16_bad_len");
+    let output = dir.join("out.safetensors");
+
+    // Odd byte length cannot be F16 data.
+    let odd = dir.join("odd.safetensors");
+    write_safetensors(
+        &odd,
+        &[TensorData {
+            name: "h".into(),
+            dtype: DType::F16,
+            shape: vec![3],
+            raw: vec![0u8; 5],
+        }],
+        None,
+    )
+    .unwrap();
+    // Rejected either by the safetensors reader or by dequant itself; either way
+    // the error names the tensor and nothing is written.
+    let err = dequantize_safetensors(&odd, &output, 32).unwrap_err();
+    assert!(err.contains("'h'"), "error should name the tensor: {err}");
+    assert!(
+        err.contains("odd byte length") || err.contains("byte count mismatch"),
+        "unexpected error: {err}"
+    );
+    assert!(!output.exists(), "no output should be written on error");
+
+    // Byte length disagrees with the declared shape (shape says 8 elements = 16 bytes).
+    let short = dir.join("short.safetensors");
+    write_safetensors(
+        &short,
+        &[TensorData {
+            name: "h".into(),
+            dtype: DType::F16,
+            shape: vec![2, 4],
+            raw: quantize_fp16_bytes(&sample_weights(6)),
+        }],
+        None,
+    )
+    .unwrap();
+    let err = dequantize_safetensors(&short, &output, 32).unwrap_err();
+    assert!(err.contains("'h'"), "error should name the tensor: {err}");
+    assert!(
+        err.contains("does not match shape") || err.contains("byte count mismatch"),
+        "unexpected error: {err}"
+    );
+    assert!(!output.exists(), "no output should be written on error");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mismatched_int4_scale_lengths_are_rejected() {
+    let dir = temp_dir("int4_bad_scales");
+    let output = dir.join("out.safetensors");
+    let orig = sample_weights(64); // 64 elements, block_size 32 -> 2 scales
+    let q4 = quantize_int4_packed(&orig, 32);
+    assert_eq!(q4.scales.len(), 2);
+
+    for (label, scales) in [
+        ("one", vec![0.1f32]),
+        ("three", vec![0.1, 0.2, 0.3]),
+        ("none", vec![]),
+    ] {
+        let input = dir.join(format!("int4_{label}.safetensors"));
+        let tensors = vec![
+            TensorData::from_f32("w.scale", vec![scales.len()], &scales),
+            u8_tensor("w", q4.packed.clone()),
+        ];
+        write_safetensors(&input, &tensors, None).unwrap();
+        let err = dequantize_safetensors(&input, &output, 32).unwrap_err();
+        assert!(err.contains("'w'"), "error should name the tensor: {err}");
+        assert!(
+            err.contains(&format!("has {} scale(s), expected 2", scales.len())),
+            "unexpected error: {err}"
+        );
+    }
+
+    // With shape metadata, the expected scale count follows the original element count.
+    let odd = sample_weights(15); // [3, 5], block_size 16 -> 1 scale
+    let q4odd = quantize_int4_packed(&odd, 16);
+    let input = dir.join("int4_meta.safetensors");
+    let tensors = vec![
+        u8_tensor("w", q4odd.packed.clone()),
+        TensorData::from_f32("w.scale", vec![2], &[0.1, 0.2]),
+    ];
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        INT4_SHAPES_METADATA_KEY.to_string(),
+        r#"{"w":[3,5]}"#.to_string(),
+    );
+    write_safetensors(&input, &tensors, Some(meta)).unwrap();
+    let err = dequantize_safetensors(&input, &output, 16).unwrap_err();
+    assert!(
+        err.contains("has 2 scale(s), expected 1"),
+        "unexpected error: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metadata_is_preserved_verbatim_including_int4_shapes() {
+    let dir = temp_dir("metadata");
+    let input = dir.join("meta.safetensors");
+    let output = dir.join("restored.safetensors");
+
+    let orig = sample_weights(15);
+    let q4 = quantize_int4_packed(&orig, 16);
+    let fp16 = quantize_fp16_bytes(&sample_weights(8));
+    let tensors = vec![
+        TensorData {
+            name: "h".into(),
+            dtype: DType::F16,
+            shape: vec![8],
+            raw: fp16,
+        },
+        u8_tensor("w", q4.packed.clone()),
+        TensorData::from_f32("w.scale", vec![q4.scales.len()], &q4.scales),
+    ];
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), "pt".into());
+    meta.insert("note".into(), "unicode ✓ and \"quotes\"".into());
+    meta.insert("empty".into(), String::new());
+    meta.insert(
+        INT4_SHAPES_METADATA_KEY.to_string(),
+        r#"{"w":[3,5]}"#.to_string(),
+    );
+    write_safetensors(&input, &tensors, Some(meta.clone())).unwrap();
+
+    let summary = dequantize_safetensors(&input, &output, 16).unwrap();
+    assert_eq!(summary.dequantized_fp16, 1);
+    assert_eq!(summary.dequantized_int4, 1);
+
+    let restored = read_safetensors_with_metadata(&output).unwrap();
+    assert_eq!(restored.metadata, meta);
+    let map = by_name(&restored.tensors);
+    assert_eq!(map["w"].shape, vec![3, 5]);
+    assert!(!map.contains_key("w.scale"));
+
+    // A file without metadata stays without metadata.
+    let plain_in = dir.join("plain.safetensors");
+    let plain_out = dir.join("plain_out.safetensors");
+    write_safetensors(
+        &plain_in,
+        &[TensorData::from_f32("p", vec![2], &[1.0, 2.0])],
+        None,
+    )
+    .unwrap();
+    dequantize_safetensors(&plain_in, &plain_out, 32).unwrap();
+    assert!(read_safetensors_with_metadata(&plain_out)
+        .unwrap()
+        .metadata
+        .is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metadata_is_preserved_for_passthrough_only_files() {
+    let dir = temp_dir("metadata_passthrough");
+    let input = dir.join("meta.safetensors");
+    let output = dir.join("restored.safetensors");
+    let mut meta = BTreeMap::new();
+    meta.insert("author".into(), "crushml".into());
+    write_safetensors(
+        &input,
+        &[
+            TensorData::from_f32("orphan.scale", vec![1], &[0.5]),
+            TensorData::from_f32("w", vec![2], &[1.0, 2.0]),
+        ],
+        Some(meta.clone()),
+    )
+    .unwrap();
+    let summary = dequantize_safetensors(&input, &output, 32).unwrap();
+    assert_eq!(summary.passthrough, 2);
+    assert_eq!(
+        read_safetensors_with_metadata(&output).unwrap().metadata,
+        meta
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
