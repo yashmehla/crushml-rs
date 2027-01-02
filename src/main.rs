@@ -502,14 +502,18 @@ fn print_eval_text(report: &crushml::eval::RetrievalEvalReport) {
         report.baseline_variant, report.metric_label, report.baseline_self_recall
     );
     println!(
-        "{:<14} {:>12} {:>24}",
-        "Variant", report.metric_label, "Mean Rank Displacement"
+        "{:<14} {:>12} {:>12} {:>12} {:>24}",
+        "Variant",
+        report.metric_label,
+        format!("mrr@{}", report.k),
+        format!("ndcg@{}", report.k),
+        "Mean Rank Displacement"
     );
-    println!("{}", "-".repeat(54));
+    println!("{}", "-".repeat(80));
     for v in &report.variants {
         println!(
-            "{:<14} {:>12.4} {:>24.4}",
-            v.variant, v.recall_at_k, v.mean_rank_displacement
+            "{:<14} {:>12.4} {:>12.4} {:>12.4} {:>24.4}",
+            v.variant, v.recall_at_k, v.mrr_at_k, v.ndcg_at_k, v.mean_rank_displacement
         );
     }
     for v in &report.variants {
@@ -522,10 +526,14 @@ fn print_eval_text(report: &crushml::eval::RetrievalEvalReport) {
         );
         for q in &v.worst_queries {
             println!(
-                "  [q{}] {}={:.4} mean_rank_disp={:.4} | {:?}",
+                "  [q{}] {}={:.4} mrr@{}={:.4} ndcg@{}={:.4} mean_rank_disp={:.4} | {:?}",
                 q.query_index,
                 report.metric_label,
                 q.recall_at_k,
+                report.k,
+                q.mrr_at_k,
+                report.k,
+                q.ndcg_at_k,
                 q.mean_rank_displacement,
                 q.query
             );
