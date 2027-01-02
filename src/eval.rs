@@ -30,7 +30,7 @@ use tokenizers::Tokenizer;
 use crate::engine::{validate_int4_block_size, INT4_BLOCK_SIZE};
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, quantize_fp16_bytes,
-    quantize_int4_packed, quantize_int8_symmetric,
+    quantize_int4_packed_with_clip_search, quantize_int8_symmetric,
 };
 use crate::safetensors::{read_safetensors, DType, TensorData};
 
@@ -151,6 +151,8 @@ pub struct EvalConfig {
     pub pooling: PoolingStrategy,
     pub normalize: bool,
     pub int4_block_size: usize,
+    #[serde(default)]
+    pub int4_clip_search: bool,
     pub max_length: Option<usize>,
     /// Maximum number of texts per forward pass. None processes all texts together.
     pub batch_size: Option<usize>,
@@ -162,6 +164,7 @@ impl Default for EvalConfig {
             pooling: PoolingStrategy::Mean,
             normalize: true,
             int4_block_size: INT4_BLOCK_SIZE,
+            int4_clip_search: false,
             max_length: None,
             batch_size: None,
         }
@@ -250,6 +253,17 @@ impl BertEmbeddingModel {
         variant: EvalVariant,
         int4_block_size: usize,
     ) -> Result<HashMap<String, Tensor>, String> {
+        self.build_variant_tensors_with_clip_search(variant, int4_block_size, false)
+    }
+
+    /// Build the in-memory candle tensor map for `variant`, optionally using MSE-optimal
+    /// INT4 clipping search when `variant` is [`EvalVariant::Int4Packed`].
+    pub fn build_variant_tensors_with_clip_search(
+        &self,
+        variant: EvalVariant,
+        int4_block_size: usize,
+        int4_clip_search: bool,
+    ) -> Result<HashMap<String, Tensor>, String> {
         validate_int4_block_size(int4_block_size)?;
 
         let mut map = HashMap::with_capacity(self.base_tensors.len());
@@ -261,6 +275,7 @@ impl BertEmbeddingModel {
                     &tensor.shape,
                     variant,
                     int4_block_size,
+                    int4_clip_search,
                 );
                 let expected = tensor.numel();
                 if dequantized.len() != expected {
@@ -296,7 +311,7 @@ impl BertEmbeddingModel {
             return Ok(self.embedding_batch(variant, eval_cfg, Vec::new()));
         }
 
-        let model = self.build_variant_model(variant, eval_cfg.int4_block_size)?;
+        let model = self.build_variant_model(variant, eval_cfg)?;
         self.embed_with(&model, texts, variant, eval_cfg)
     }
 
@@ -311,7 +326,7 @@ impl BertEmbeddingModel {
     ) -> Result<(EmbeddingBatch, EmbeddingBatch), String> {
         validate_embed_config(eval_cfg)?;
 
-        let model = self.build_variant_model(variant, eval_cfg.int4_block_size)?;
+        let model = self.build_variant_model(variant, eval_cfg)?;
         let corpus = self.embed_with(&model, corpus, variant, eval_cfg)?;
         let queries = self.embed_with(&model, queries, variant, eval_cfg)?;
         Ok((corpus, queries))
@@ -321,12 +336,16 @@ impl BertEmbeddingModel {
     fn build_variant_model(
         &self,
         variant: EvalVariant,
-        int4_block_size: usize,
+        eval_cfg: &EvalConfig,
     ) -> Result<BertModel, String> {
         #[cfg(test)]
         tests::record_model_build(variant);
 
-        let tensors = self.build_variant_tensors(variant, int4_block_size)?;
+        let tensors = self.build_variant_tensors_with_clip_search(
+            variant,
+            eval_cfg.int4_block_size,
+            eval_cfg.int4_clip_search,
+        )?;
         let vb = VarBuilder::from_tensors(tensors, CandleDType::F32, &self.device);
         BertModel::load(vb, &self.config).map_err(|e| {
             format!(
@@ -551,6 +570,7 @@ fn dequantize_variant_weights(
     shape: &[usize],
     variant: EvalVariant,
     int4_block_size: usize,
+    int4_clip_search: bool,
 ) -> Vec<f32> {
     match variant {
         EvalVariant::Fp32 => weights.to_vec(),
@@ -567,7 +587,8 @@ fn dequantize_variant_weights(
             dequantize_int8(&q, shape)
         }
         EvalVariant::Int4Packed => {
-            let q = quantize_int4_packed(weights, int4_block_size);
+            let q =
+                quantize_int4_packed_with_clip_search(weights, int4_block_size, int4_clip_search);
             dequantize_int4_packed(&q, int4_block_size)
         }
     }
