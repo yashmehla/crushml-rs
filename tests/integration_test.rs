@@ -2941,6 +2941,137 @@ fn bundle_regenerates_snippets_from_a_saved_report() {
     }
 }
 
+fn quantize_cli(input: &Path, precision: &str, output: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("quantize")
+        .arg(input)
+        .args(["--precision", precision, "-o"])
+        .arg(output)
+        .output()
+        .expect("run crushml quantize")
+}
+
+#[test]
+fn test_cli_quantize_matches_the_run_sweep() {
+    let dir = TempDir::new("crushml_quantize");
+    let model = dir.path().join("model.safetensors");
+    let ramp = |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * 0.37).sin() * 0.2).collect() };
+    let ids = TensorData {
+        name: "ids".into(),
+        dtype: DType::I64,
+        shape: vec![3],
+        raw: (0..24).collect(),
+    };
+    let mask = TensorData {
+        name: "mask".into(),
+        dtype: DType::BOOL,
+        shape: vec![5],
+        raw: vec![1, 0, 1, 1, 0],
+    };
+    let metadata = std::collections::BTreeMap::from([("format".to_string(), "pt".to_string())]);
+    write_safetensors(
+        &model,
+        &[
+            ids.clone(),
+            TensorData::from_f32("a.weight", vec![5, 71], &ramp(355)),
+            mask.clone(),
+            TensorData::from_f32("a.bias", vec![5], &ramp(5)),
+        ],
+        Some(metadata),
+    )
+    .unwrap();
+    let sweep = run_crush(&CrushConfig {
+        model_path: Some(model.clone()),
+        output_dir: dir.path().join("sweep"),
+        ..CrushConfig::default()
+    })
+    .unwrap();
+
+    for (precision, dtype) in [
+        ("fp16", DType::F16),
+        ("int8_tensor", DType::I8),
+        ("int8_channel", DType::I8),
+        ("int4_packed", DType::U8),
+    ] {
+        let output = dir.path().join(format!("{precision}.safetensors"));
+        let result = quantize_cli(&model, precision, &output);
+        assert!(
+            result.status.success(),
+            "{precision}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let file = read_safetensors_with_metadata(&output).unwrap();
+        assert_eq!(file.metadata["format"], "pt");
+        assert_eq!(file.metadata["crushml_variant"], precision);
+        let tensor = |name: &str| file.tensors.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(tensor("a.weight").dtype, dtype, "{precision}");
+        for original in [&ids, &mask] {
+            let copy = tensor(&original.name);
+            assert_eq!(copy.dtype, original.dtype, "{precision}");
+            assert_eq!(copy.shape, original.shape, "{precision}");
+            assert_eq!(copy.raw, original.raw, "{precision}");
+        }
+
+        let swept = Path::new(&sweep.output_dir).join(format!("model_{precision}.safetensors"));
+        assert!(
+            fs::read(&output).unwrap() == fs::read(swept).unwrap(),
+            "{precision} differs from crushml run"
+        );
+
+        // `crushml dequant` restores the original shapes, INT4 included.
+        let restored = dir.path().join(format!("{precision}_f32.safetensors"));
+        crushml::dequant::dequantize_safetensors(&output, &restored, 32).unwrap();
+        let restored = read_safetensors(&restored).unwrap();
+        let weight = restored.iter().find(|t| t.name == "a.weight").unwrap();
+        assert_eq!((&weight.dtype, &weight.shape), (&DType::F32, &vec![5, 71]));
+    }
+}
+
+#[test]
+fn test_cli_quantize_refuses_bad_input_and_existing_output() {
+    let dir = TempDir::new("crushml_quantize_errors");
+    let model = dir.path().join("model.safetensors");
+    write_safetensors(
+        &model,
+        &[TensorData::from_f32("w", vec![2], &[0.5, -0.5])],
+        None,
+    )
+    .unwrap();
+    let before = fs::read(&model).unwrap();
+
+    // The input itself is an existing file, so it is safe too.
+    let result = quantize_cli(&model, "fp16", &model);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Failed to write"));
+    assert!(fs::read(&model).unwrap() == before);
+
+    let output = dir.path().join("out.safetensors");
+    let result = quantize_cli(&model, "int2", &output);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("int8_channel"));
+
+    let result = quantize_cli(&dir.path().join("missing.safetensors"), "fp16", &output);
+    assert_eq!(result.status.code(), Some(1));
+
+    let ids = dir.path().join("ids.safetensors");
+    write_safetensors(
+        &ids,
+        &[TensorData {
+            name: "ids".into(),
+            dtype: DType::I64,
+            shape: vec![1],
+            raw: vec![0; 8],
+        }],
+        None,
+    )
+    .unwrap();
+    let result = quantize_cli(&ids, "fp16", &output);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no floating-point"));
+    assert!(!output.exists());
+}
+
 fn write_raw_safetensors(path: &Path, header_json: &str, payload: &[u8]) {
     let header = header_json.as_bytes();
     let mut bytes = Vec::with_capacity(8 + header.len() + payload.len());

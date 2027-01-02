@@ -11,8 +11,8 @@ use crushml::codegen::{
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{
-    format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export,
-    validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
+    format_bytes_kb, format_params, quantize_checkpoint, run_crush, run_crush_mmap,
+    run_gguf_export, validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
 };
 use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
@@ -142,6 +142,21 @@ enum Commands {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
+    },
+    /// Quantize a model to one precision and write a single .safetensors file.
+    Quantize {
+        /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json.
+        input: PathBuf,
+        /// Precision of the floating-point tensors in the output.
+        #[arg(
+            short,
+            long,
+            value_parser = ["fp16", "int8_tensor", "int8_channel", "int4_packed"]
+        )]
+        precision: String,
+        /// Output .safetensors file. It must not exist yet.
+        #[arg(short, long)]
+        output: PathBuf,
     },
     /// Compare two .safetensors checkpoints tensor by tensor.
     Diff {
@@ -796,6 +811,21 @@ fn main() {
                 );
             }
         }
+        Commands::Quantize {
+            input,
+            precision,
+            output,
+        } => match quantize_checkpoint(&input, &precision, &output) {
+            Ok(size_bytes) => println!(
+                "{precision}: {} ({})",
+                output.display(),
+                format_bytes_kb(size_bytes as f64 / 1024.0)
+            ),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        },
         Commands::Diff {
             baseline,
             candidate,

@@ -82,6 +82,9 @@ crushml run --demo --ui
 # Quantize any Hugging Face / Candle / PyTorch .safetensors file
 crushml run model.safetensors --ui
 
+# Write one precision straight to one file, without the sweep
+crushml quantize model.safetensors --precision int8_channel -o model-int8.safetensors
+
 # Sharded checkpoint: pass its directory or model.safetensors.index.json
 crushml run ./my-model/
 
@@ -160,6 +163,7 @@ The recommended variant still uses the existing cosine-drop budget.
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR]` | Regenerate loaders for a saved run. |
 | `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints tensor by tensor. |
+| `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |
 

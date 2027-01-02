@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::codegen::{generate_rust_snippet, generate_ts_web_snippet};
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
-    quantize_fp16_bytes, quantize_int4_packed_with_clip_search, quantize_int8_symmetric,
-    rmse_from_energy, sqnr_from_energies,
+    quantize_fp16_bytes, quantize_int4_packed, quantize_int4_packed_with_clip_search,
+    quantize_int8_symmetric, rmse_from_energy, sqnr_from_energies,
 };
 use crate::safetensors::{
     decode_f32, CheckpointReader, DType, SafetensorsWriter, TensorData, TensorInfo,
@@ -231,6 +231,42 @@ fn declare_outputs(variant: usize, t: &TensorInfo, int4_block_size: usize) -> Ve
             ]
         }
     }
+}
+
+/// The tensor list and metadata of a variant's output file.
+fn variant_header(
+    variant: usize,
+    infos: &[TensorInfo],
+    floats: &[usize],
+    passthrough: &[usize],
+    mut metadata: BTreeMap<String, String>,
+    int4_block_size: usize,
+) -> Result<(Vec<TensorInfo>, BTreeMap<String, String>), String> {
+    let mut declared: Vec<TensorInfo> = floats
+        .iter()
+        .flat_map(|&i| declare_outputs(variant, &infos[i], int4_block_size))
+        .collect();
+    declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
+    metadata.insert(
+        "crushml_variant".to_string(),
+        VARIANTS[variant].0.to_string(),
+    );
+    metadata.insert(
+        "crushml_version".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    if variant == INT4 {
+        let shapes: BTreeMap<String, Vec<usize>> = floats
+            .iter()
+            .map(|&i| (infos[i].name.clone(), infos[i].shape.clone()))
+            .collect();
+        metadata.insert(
+            INT4_SHAPES_METADATA_KEY.to_string(),
+            serde_json::to_string(&shapes)
+                .map_err(|e| format!("Failed to serialize INT4 tensor shapes metadata: {e}"))?,
+        );
+    }
+    Ok((declared, metadata))
 }
 
 /// Running totals for one variant, filled tensor by tensor.
@@ -535,6 +571,82 @@ pub fn write_new_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), Str
         .map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
+/// Quantize a checkpoint to one precision and write it to a new `.safetensors` file.
+///
+/// `precision` is `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. The output is
+/// identical to the file that [`run_crush`] writes for that variant, without the sweep.
+/// Tensors are loaded one at a time, and non-floating-point tensors are copied unchanged.
+///
+/// Returns the output size in bytes. Fails if `output` already exists, so the input
+/// cannot be overwritten. An output that could not be completed is removed.
+pub fn quantize_checkpoint(input: &Path, precision: &str, output: &Path) -> Result<u64, String> {
+    let variant = (FP16..VARIANTS.len())
+        .find(|&v| VARIANTS[v].0 == precision)
+        .ok_or_else(|| format!("Unknown precision '{precision}'"))?;
+    let mut reader = CheckpointReader::open(input)?;
+    let infos = reader.tensors.clone();
+    if infos.is_empty() {
+        return Err("Input file contains 0 tensors.".into());
+    }
+    let (floats, passthrough): (Vec<usize>, Vec<usize>) =
+        (0..infos.len()).partition(|&i| infos[i].dtype.is_float());
+    if floats.is_empty() {
+        return Err("Input file contains no floating-point weight tensors.".into());
+    }
+
+    let (declared, metadata) = variant_header(
+        variant,
+        &infos,
+        &floats,
+        &passthrough,
+        reader.metadata.clone(),
+        INT4_BLOCK_SIZE,
+    )?;
+    let writer = SafetensorsWriter::create_new(output, &declared, Some(metadata))?;
+    let result = write_quantized(&mut reader, writer, variant, &floats, &passthrough);
+    if result.is_err() {
+        // `create_new` succeeded, so this file is ours.
+        let _ = fs::remove_file(output);
+    }
+    result
+}
+
+fn write_quantized(
+    reader: &mut CheckpointReader,
+    mut writer: SafetensorsWriter,
+    variant: usize,
+    floats: &[usize],
+    passthrough: &[usize],
+) -> Result<u64, String> {
+    for &index in floats {
+        let (values, shape) = reader.with_tensor_bytes(index, |info, raw| {
+            Ok((
+                decode_f32(&info.dtype, &info.name, raw)?,
+                info.shape.clone(),
+            ))
+        })?;
+        let (data, scales) = match variant {
+            FP16 => (quantize_fp16_bytes(&values), None),
+            INT8_TENSOR | INT8_CHANNEL => {
+                let q = quantize_int8_symmetric(&values, &shape, variant == INT8_CHANNEL);
+                (q.data.iter().map(|&v| v as u8).collect(), Some(q.scales))
+            }
+            _ => {
+                let q = quantize_int4_packed(&values, INT4_BLOCK_SIZE);
+                (q.packed, Some(q.scales))
+            }
+        };
+        writer.push(&data)?;
+        if let Some(scales) = scales {
+            writer.push(&TensorData::from_f32("", vec![], &scales).raw)?;
+        }
+    }
+    for &index in passthrough {
+        reader.with_tensor_bytes(index, |_info, raw| writer.push(raw))?;
+    }
+    writer.finish()
+}
+
 /// Execute the Rust quantization & benchmarking sweep using the default streaming reader.
 pub fn run_crush(config: &CrushConfig) -> Result<CrushResult, String> {
     let (source_label, baseline_model_path, source) = if config.demo {
@@ -639,31 +751,14 @@ fn run_crush_with_source(
             writers.push(None);
             continue;
         }
-        let mut declared: Vec<TensorInfo> = floats
-            .iter()
-            .flat_map(|&i| declare_outputs(variant, &infos[i], int4_block_size))
-            .collect();
-        declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
-        let mut metadata = base_metadata.clone();
-        metadata.insert(
-            "crushml_variant".to_string(),
-            VARIANTS[variant].0.to_string(),
-        );
-        metadata.insert(
-            "crushml_version".to_string(),
-            env!("CARGO_PKG_VERSION").to_string(),
-        );
-        if variant == INT4 {
-            let shapes: BTreeMap<String, Vec<usize>> = floats
-                .iter()
-                .map(|&i| (infos[i].name.clone(), infos[i].shape.clone()))
-                .collect();
-            metadata.insert(
-                INT4_SHAPES_METADATA_KEY.to_string(),
-                serde_json::to_string(&shapes)
-                    .map_err(|e| format!("Failed to serialize INT4 tensor shapes metadata: {e}"))?,
-            );
-        }
+        let (declared, metadata) = variant_header(
+            variant,
+            &infos,
+            &floats,
+            &passthrough,
+            base_metadata.clone(),
+            int4_block_size,
+        )?;
         writers.push(Some(SafetensorsWriter::create_new(
             path,
             &declared,
