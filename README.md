@@ -158,6 +158,16 @@ two decimal places and RMSE to six, with `N/A` for unavailable values.
 
 The recommended variant still uses the existing cosine-drop budget.
 
+To gate a CI job on it, use `run --min-sqnr <DB>`. The run writes its files and
+output as usual, then exits with code 1 if the recommended variant's SQNR is
+below the limit. A value equal to the limit passes. Only a number can fail: an
+N/A SQNR passes, for example when `fp32_baseline` is recommended because it is
+an exact copy.
+
+```bash
+crushml run model.safetensors --min-sqnr 30
+```
+
 ---
 
 ## CLI reference
@@ -178,9 +188,10 @@ The recommended variant still uses the existing cosine-drop budget.
 | Root | `-V`, `--version` | Print the version. |
 | Root and subcommands | `-h`, `--help` | Print help for the current command. |
 | run | `-o`, `--output <DIR>` | Write artifacts and reports here (default `.crushml`). |
-| run | `--format <FORMAT>` | Set the output artifact format: `safetensors` (default) or `gguf`. `gguf` does not support `--ui`, `--max-drop`, `--threads`, `--mmap`, or `--block-size`. |
+| run | `--format <FORMAT>` | Set the output artifact format: `safetensors` (default) or `gguf`. `gguf` does not support `--ui`, `--max-drop`, `--threads`, `--mmap`, `--block-size`, or `--min-sqnr`. |
 | run | `--gguf-types <TYPES>` | Select GGUF encodings in output order. Requires `--format gguf`. Defaults to `q4_0,q8_0`. |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
+| run | `--min-sqnr <DB>` | Exit with code 1 if the recommended variant's SQNR is below this many dB (any finite number). N/A passes. Cannot be combined with `--ui` or `--format gguf`. |
 | diff | `--only-changed` | Hide exact matches with the same dtype and size in text or JSON. All rows still participate in threshold checks. |
 | diff | `--min-cosine <F64>` | Fail the comparison if a comparable tensor has cosine similarity below this limit. |
 | diff | `--max-abs <F64>` | Fail the comparison if a comparable tensor has a greater maximum absolute difference. |
@@ -280,6 +291,20 @@ cargo run --features hf -- run hf://org/repo
   limit, reject symlinks/reparse points in application-controlled cache paths, and
   structurally validate the `.safetensors` header before publishing. Structural validation
   is not cryptographic integrity verification.
+
+## ONNX models
+
+```bash
+crushml run model.onnx
+```
+
+Writes `model_fp16.onnx`, `model_int8_tensor.onnx` and `model_int8_channel.onnx` next to `results.json` and `report.md`, using a pure-Rust protobuf reader and writer.
+
+- `FP16` stores the weights as `FLOAT16` and casts them back with `Cast` (opset 9+).
+- `INT8` is weight-only QDQ: `INT8` weights read through `DequantizeLinear` (opset 10+ per tensor, 13+ per channel, along axis 0). Activations are not quantized, so no `QuantizeLinear` nodes are added.
+- Only finite `FLOAT`/`FLOAT16` initializers of rank 2 or higher are rewritten. Biases, scalars, graph inputs, `Constant` nodes and subgraph initializers stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
+- A variant the model cannot support is skipped with a warning. Models before IR version 4, and models with external data files, are not supported.
+- The metrics compare the rewritten weights with the originals, decoded from each written file. Accuracy is not measured, and the INT4, `--mmap` and GGUF options do not apply.
 
 ## Regenerate loaders from a saved run
 

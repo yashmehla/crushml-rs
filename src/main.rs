@@ -8,21 +8,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use crushml::codegen::{
-    generate_python_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
+    generate_onnx_python_snippet, generate_onnx_rust_snippet, generate_python_snippet,
+    generate_rust_snippet, generate_ts_bundle_snippet,
 };
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{
-    format_bytes_kb, format_params, parse_gguf_types, quantize_checkpoint, run_crush,
-    run_crush_mmap, run_gguf_export, run_gguf_export_with_types, validate_int4_block_size,
-    CrushConfig, INT4_BLOCK_SIZE,
+    format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, parse_keep_fp16,
+    quantize_checkpoint, run_crush, run_crush_mmap, run_gguf_export, run_gguf_export_with_types,
+    validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
 };
 use crushml::hf::resolve_model_path;
 use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crushml::safetensors::{inspect_safetensors, CheckpointSummary};
+use crushml::safetensors::{
+    inspect_safetensors_with_options, CheckpointSummary, InspectSort, DEFAULT_INSPECT_TOP_TENSORS,
+};
 use crushml::server::{serve_dashboard, serve_dashboard_with_output};
 
 #[derive(Parser)]
@@ -55,6 +58,24 @@ enum Language {
     Rs,
     Ts,
     Py,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum InspectSortArg {
+    #[default]
+    Size,
+    Params,
+    Name,
+}
+
+impl From<InspectSortArg> for InspectSort {
+    fn from(value: InspectSortArg) -> Self {
+        match value {
+            InspectSortArg::Size => InspectSort::Size,
+            InspectSortArg::Params => InspectSort::Params,
+            InspectSortArg::Name => InspectSort::Name,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -93,9 +114,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Quantize a .safetensors model (or --demo) across FP32, FP16, INT8, and INT4.
+    /// Quantize a .safetensors model (or --demo) across FP32, FP16, INT8, and INT4, or an .onnx model.
     Run {
-        /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json (omit when passing --demo).
+        /// Path to a .safetensors file, a sharded checkpoint directory, its .index.json, or an .onnx model (omit when passing --demo).
         model_path: Option<PathBuf>,
         /// Output directory for compressed artifacts and reports.
         #[arg(short, long, default_value = ".crushml")]
@@ -109,6 +130,9 @@ enum Commands {
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
         #[arg(long, default_value_t = 0.015)]
         max_drop: f64,
+        /// Exit with code 1 if the recommended variant's SQNR is below this many dB. N/A SQNR (such as an exact copy) passes. Not for GGUF or --ui.
+        #[arg(long, value_name = "DB", allow_hyphen_values = true, value_parser = parse_min_sqnr, conflicts_with = "ui")]
+        min_sqnr: Option<f64>,
         /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
         #[arg(long)]
         int4_clip_search: bool,
@@ -118,6 +142,9 @@ enum Commands {
         /// Block size for packed INT4 quantization (power of two >= 8).
         #[arg(long, default_value_t = INT4_BLOCK_SIZE)]
         block_size: usize,
+        /// Comma-separated layer name patterns kept in FP16 for INT8/INT4 variants (e.g. norm,head,embeddings).
+        #[arg(long, value_name = "PATTERNS")]
+        keep_fp16: Option<String>,
         /// Run a built-in zero-setup quantization benchmark.
         #[arg(long)]
         demo: bool,
@@ -176,6 +203,12 @@ enum Commands {
     Inspect {
         /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json.
         model_path: PathBuf,
+        /// Sort order for displayed tensors.
+        #[arg(long, value_enum, default_value_t = InspectSortArg::Size)]
+        sort: InspectSortArg,
+        /// Maximum number of tensors to display.
+        #[arg(long, default_value_t = DEFAULT_INSPECT_TOP_TENSORS, value_name = "N")]
+        top: usize,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -266,7 +299,7 @@ fn format_shape(shape: &[usize]) -> String {
     format!("[{}]", dims.join(", "))
 }
 
-fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary) {
+fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary, sort: InspectSort) {
     println!("crushml inspect — {}", model_path.display());
     println!(
         "Tensors: {} | Params: {} ({}) | Size: {} ({} bytes)",
@@ -299,8 +332,13 @@ fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary) {
     }
 
     println!();
+    let heading = match sort {
+        InspectSort::Size => "Top largest tensors",
+        InspectSort::Params => "Tensors sorted by params",
+        InspectSort::Name => "Tensors sorted by name",
+    };
     println!(
-        "Top largest tensors ({} of {}):",
+        "{heading} ({} of {}):",
         summary.top_tensors.len(),
         summary.tensor_count
     );
@@ -347,6 +385,25 @@ fn parse_max_abs(value: &str) -> Result<f64, String> {
         .ok()
         .filter(|value| value.is_finite() && *value >= 0.0)
         .ok_or_else(|| "must be a finite, non-negative number".to_owned())
+}
+
+fn parse_min_sqnr(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| "must be a finite number of dB".to_owned())
+}
+
+/// Gate for `run --min-sqnr`. Only a finite SQNR below the limit fails, so an
+/// equal value passes and so does N/A (for example an exact copy).
+fn check_min_sqnr(variant: &str, sqnr_db: Option<f64>, limit: f64) -> Result<(), String> {
+    match sqnr_db {
+        Some(value) if value.is_finite() && value < limit => Err(format!(
+            "SQNR of recommended variant {variant} is {value} dB, below --min-sqnr {limit} dB"
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn diff_check_violations(
@@ -583,6 +640,7 @@ fn bundle(
         return Err("Invalid variant or artifact filename".into());
     }
 
+    let onnx = is_onnx_path(Path::new(artifact));
     let languages = [Language::Rs, Language::Ts, Language::Py];
     let targets = lang
         .as_ref()
@@ -591,8 +649,11 @@ fn bundle(
     let mut files = Vec::new();
     for target in targets {
         let (filename, source) = match target {
+            Language::Rs if onnx => ("infer.rs", generate_onnx_rust_snippet(artifact, name)),
+            Language::Py if onnx => ("infer.py", generate_onnx_python_snippet(artifact)),
             Language::Rs => ("infer.rs", generate_rust_snippet(artifact, name)),
             Language::Py => ("infer.py", generate_python_snippet(artifact)),
+            Language::Ts if onnx => ("infer.ts", generate_ts_bundle_snippet(artifact)),
             Language::Ts => {
                 // ONNX Runtime Web requires a separately exported ONNX graph.
                 let stem = artifact.strip_suffix(".safetensors").unwrap_or(artifact);
@@ -765,9 +826,11 @@ fn main() {
             format,
             gguf_types,
             max_drop,
+            min_sqnr,
             int4_clip_search,
             skip_1d,
             block_size,
+            keep_fp16,
             demo,
             threads,
             mmap,
@@ -812,6 +875,11 @@ fn main() {
                     process::exit(2);
                 }
 
+                if min_sqnr.is_some() {
+                    eprintln!("Error: --min-sqnr is only supported for the safetensors sweep");
+                    process::exit(2);
+                }
+
                 if threads.is_some() {
                     eprintln!("Error: --threads is only supported for the safetensors sweep");
                     process::exit(2);
@@ -823,6 +891,10 @@ fn main() {
                 }
                 if block_size != INT4_BLOCK_SIZE {
                     eprintln!("Error: --block-size is only supported for the safetensors sweep");
+                    process::exit(2);
+                }
+                if keep_fp16.is_some() {
+                    eprintln!("Error: --keep-fp16 is only supported for the safetensors sweep");
                     process::exit(2);
                 }
 
@@ -851,6 +923,16 @@ fn main() {
                     }
                 }
             };
+            let parsed_keep_fp16 = match keep_fp16.as_deref() {
+                Some(raw) => match parse_keep_fp16(raw) {
+                    Ok(patterns) => patterns,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(2);
+                    }
+                },
+                None => Vec::new(),
+            };
             let cfg = CrushConfig {
                 model_path,
                 output_dir: output,
@@ -858,6 +940,7 @@ fn main() {
                 int4_clip_search,
                 skip_1d,
                 int4_block_size: block_size,
+                keep_fp16: parsed_keep_fp16,
                 demo,
                 seed: 42,
             };
@@ -933,6 +1016,18 @@ fn main() {
                 if let Some(count) = res.rayon_threads {
                     println!("Rayon threads: {count}");
                 }
+                if !res.keep_fp16_patterns.is_empty() {
+                    let noun = if res.fp16_kept_tensors.len() == 1 {
+                        "tensor"
+                    } else {
+                        "tensors"
+                    };
+                    println!(
+                        "Keep FP16: {} ({} {noun} kept in F16 for INT8/INT4)",
+                        res.keep_fp16_patterns.join(", "),
+                        res.fp16_kept_tensors.len()
+                    );
+                }
                 println!(
                     "{:<14} {:<10} {:>11} {:>8} {:>10} {:>10} {:>10} {:>8} {:>9}",
                     "Variant",
@@ -976,6 +1071,18 @@ fn main() {
                     res.compression_ratio,
                     res.best_artifact_path
                 );
+            }
+            // Checked last, so a failing run still writes its files and output.
+            if let Some(limit) = min_sqnr {
+                let sqnr_db = res
+                    .variants
+                    .iter()
+                    .find(|v| v.variant == res.recommended_variant)
+                    .and_then(|v| v.sqnr_db);
+                if let Err(e) = check_min_sqnr(&res.recommended_variant, sqnr_db, limit) {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
             }
             if ui {
                 if let Err(e) = serve_dashboard_with_output(
@@ -1038,18 +1145,25 @@ fn main() {
                 process::exit(1);
             }
         },
-        Commands::Inspect { model_path, json } => {
-            let summary = inspect_safetensors(&model_path).unwrap_or_else(|e| {
-                eprintln!("Error: {e}");
-                process::exit(1);
-            });
+        Commands::Inspect {
+            model_path,
+            sort,
+            top,
+            json,
+        } => {
+            let sort = InspectSort::from(sort);
+            let summary =
+                inspect_safetensors_with_options(&model_path, sort, top).unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                });
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&summary).expect("serialize inspect summary")
                 );
             } else {
-                print_inspect_text(&model_path, &summary);
+                print_inspect_text(&model_path, &summary, sort);
             }
         }
         Commands::Diff {
@@ -1335,7 +1449,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_max_drop, validate_min_recall};
+    use super::{check_min_sqnr, parse_min_sqnr, validate_max_drop, validate_min_recall};
+
+    #[test]
+    fn min_sqnr_accepts_any_finite_number() {
+        assert_eq!(parse_min_sqnr("30"), Ok(30.0));
+        assert_eq!(parse_min_sqnr("-12.5"), Ok(-12.5));
+        assert_eq!(parse_min_sqnr("0"), Ok(0.0));
+    }
+
+    #[test]
+    fn min_sqnr_rejects_non_finite_and_non_numbers() {
+        for value in ["NaN", "inf", "-inf", "infinity", "1e999", "", "30dB"] {
+            assert!(parse_min_sqnr(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn min_sqnr_fails_only_a_finite_value_below_the_limit() {
+        assert!(check_min_sqnr("int8", Some(30.0), 29.0).is_ok());
+        assert!(check_min_sqnr("int8", Some(30.0), 30.0).is_ok());
+        assert!(check_min_sqnr("fp32_baseline", None, 1000.0).is_ok());
+        assert!(check_min_sqnr("int8", Some(f64::NEG_INFINITY), 0.0).is_ok());
+        assert!(check_min_sqnr("int8", Some(-5.0), -10.0).is_ok());
+        let error = check_min_sqnr("int8", Some(-5.0), -1.0).unwrap_err();
+        assert!(error.contains("int8") && error.contains("-5 dB") && error.contains("-1 dB"));
+    }
 
     #[test]
     fn max_drop_accepts_values_in_range() {

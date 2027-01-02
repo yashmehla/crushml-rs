@@ -17,6 +17,7 @@ pub mod engine;
 #[cfg(feature = "eval")]
 pub mod eval;
 pub mod gguf_reader;
+pub mod onnx;
 pub mod quantize;
 pub mod safetensors;
 pub mod server;

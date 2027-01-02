@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crushml::engine::{run_crush, run_crush_mmap, CrushConfig, CrushResult};
+use crushml::dequant::dequantize_safetensors;
+use crushml::engine::{
+    run_crush, run_crush_mmap, CrushConfig, CrushResult, INT4_BLOCK_SIZE, INT4_SHAPES_METADATA_KEY,
+    KEEP_FP16_METADATA_KEY,
+};
 use crushml::quantize::{
     active_simd_backend, cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed,
     dequantize_int8, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse,
@@ -391,6 +395,82 @@ fn test_cli_demo_json_stdout() {
             .count(),
         5
     );
+}
+
+fn run_demo(output_dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--output"])
+        .arg(output_dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_cli_run_min_sqnr_sets_exit_code() {
+    let dir = TempDir::new("min_sqnr");
+    let first = run_demo(dir.path(), &["--json"]);
+    assert_eq!(first.status.code(), Some(0));
+    let result: CrushResult = serde_json::from_slice(&first.stdout).unwrap();
+    let sqnr = result
+        .variants
+        .iter()
+        .find(|v| v.variant == result.recommended_variant)
+        .and_then(|v| v.sqnr_db)
+        .expect("the demo recommends a variant with a finite SQNR");
+
+    for limit in [sqnr - 1.0, -20.0] {
+        let pass = run_demo(dir.path(), &["--min-sqnr", &limit.to_string()]);
+        assert_eq!(pass.status.code(), Some(0), "{limit}");
+        assert!(pass.stderr.is_empty(), "{limit}");
+    }
+
+    let limit = (sqnr + 1.0).to_string();
+    let fail = run_demo(dir.path(), &["--min-sqnr", &limit]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fail.stdout).contains("Recommended:"));
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    for part in [&result.recommended_variant, &sqnr.to_string(), &limit] {
+        assert!(stderr.contains(part.as_str()), "{stderr}");
+    }
+
+    // --json still puts the whole report on stdout, and the files are written.
+    let fail = run_demo(dir.path(), &["--json", "--min-sqnr", &limit]);
+    assert_eq!(fail.status.code(), Some(1));
+    let report: CrushResult = serde_json::from_slice(&fail.stdout).unwrap();
+    assert!(Path::new(&report.results_path).is_file());
+    assert!(Path::new(&report.report_path).is_file());
+    assert!(Path::new(&report.best_artifact_path).is_file());
+
+    // --quiet hides the table but not the failure.
+    let fail = run_demo(dir.path(), &["--quiet", "--min-sqnr", &limit]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(fail.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("--min-sqnr"));
+}
+
+#[test]
+fn test_cli_run_min_sqnr_rejects_bad_values_and_modes() {
+    let dir = TempDir::new("min_sqnr_invalid");
+    let output_dir = dir.path().join("out");
+    let cases: [&[&str]; 6] = [
+        &["--min-sqnr", "NaN"],
+        &["--min-sqnr", "inf"],
+        &["--min-sqnr", "-inf"],
+        &["--min-sqnr", "oops"],
+        &["--min-sqnr", "30", "--ui", "--no-browser"],
+        &["--min-sqnr", "30", "--format", "gguf"],
+    ];
+    for args in cases {
+        let output = run_demo(&output_dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--min-sqnr"),
+            "{args:?}"
+        );
+        assert!(!output_dir.exists(), "{args:?}");
+    }
 }
 
 #[test]
@@ -3880,6 +3960,362 @@ fn test_results_json_legacy_deserialization_backward_compatible() {
     assert_eq!(parsed.variants.len(), 1);
     assert_eq!(parsed.variants[0].sqnr_db, None);
     assert_eq!(parsed.variants[0].rmse, None);
+    assert!(parsed.keep_fp16_patterns.is_empty());
+    assert!(parsed.fp16_kept_tensors.is_empty());
+}
+
+#[test]
+fn test_keep_fp16_preserves_matching_layers_in_int8_and_int4() {
+    let dir = TempDir::new("crushml_keep_fp16_mixed");
+    let model_path = dir.path().join("model.safetensors");
+    let tensors = vec![
+        TensorData::from_f32(
+            "layer0.weight",
+            vec![16, 16],
+            &(0..256)
+                .map(|i| ((i as f32) - 128.0) * 0.01)
+                .collect::<Vec<_>>(),
+        ),
+        TensorData::from_f32(
+            "layer0.norm.weight",
+            vec![16],
+            &(0..16).map(|i| 0.5 + (i as f32) * 0.05).collect::<Vec<_>>(),
+        ),
+        TensorData::from_f32(
+            "head.weight",
+            vec![8, 16],
+            &(0..128)
+                .map(|i| ((i as f32) - 64.0) * 0.02)
+                .collect::<Vec<_>>(),
+        ),
+        TensorData::from_f32(
+            "head.bias",
+            vec![8],
+            &(0..8).map(|i| (i as f32) * 0.01).collect::<Vec<_>>(),
+        ),
+        TensorData {
+            name: "vocab.ids".into(),
+            dtype: DType::I64,
+            shape: vec![4],
+            raw: (0_i64..4).flat_map(|v| v.to_le_bytes()).collect(),
+        },
+    ];
+    write_safetensors(&model_path, &tensors, None).unwrap();
+
+    let result = run_crush(&CrushConfig {
+        model_path: Some(model_path),
+        output_dir: dir.path().join("out"),
+        keep_fp16: vec!["Norm".into(), "head".into()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(result.keep_fp16_patterns, vec!["norm", "head"]);
+    assert_eq!(
+        result.fp16_kept_tensors,
+        vec!["head.bias", "head.weight", "layer0.norm.weight"]
+    );
+
+    let fp16_file =
+        read_safetensors_with_metadata(Path::new(&result.variants[1].artifact)).unwrap();
+    let kept_names = ["layer0.norm.weight", "head.weight", "head.bias"];
+
+    for variant_idx in [2, 3, 4] {
+        let file =
+            read_safetensors_with_metadata(Path::new(&result.variants[variant_idx].artifact))
+                .unwrap();
+        assert_eq!(
+            file.metadata
+                .get(KEEP_FP16_METADATA_KEY)
+                .map(String::as_str),
+            Some("norm,head")
+        );
+
+        for name in kept_names {
+            let t = file
+                .tensors
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing kept tensor '{name}' in variant {variant_idx}"));
+            let ref_t = fp16_file.tensors.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(t.dtype, DType::F16);
+            assert_eq!(t.shape, ref_t.shape);
+            assert_eq!(t.raw, ref_t.raw);
+            assert!(
+                !file
+                    .tensors
+                    .iter()
+                    .any(|s| s.name == format!("{name}.scale")),
+                "kept tensor '{name}' must not emit a .scale tensor"
+            );
+        }
+
+        let compressed = file
+            .tensors
+            .iter()
+            .find(|t| t.name == "layer0.weight")
+            .unwrap();
+        let expected_dtype = if variant_idx == 4 {
+            DType::U8
+        } else {
+            DType::I8
+        };
+        assert_eq!(compressed.dtype, expected_dtype);
+        assert!(file.tensors.iter().any(|s| s.name == "layer0.weight.scale"));
+
+        let passthrough = file.tensors.iter().find(|t| t.name == "vocab.ids").unwrap();
+        assert_eq!(passthrough.dtype, DType::I64);
+    }
+
+    let int4_file =
+        read_safetensors_with_metadata(Path::new(&result.variants[4].artifact)).unwrap();
+    let shapes_json = int4_file.metadata.get(INT4_SHAPES_METADATA_KEY).unwrap();
+    let shapes: std::collections::BTreeMap<String, Vec<usize>> =
+        serde_json::from_str(shapes_json).unwrap();
+    assert_eq!(shapes.get("layer0.weight"), Some(&vec![16, 16]));
+    for name in kept_names {
+        assert!(!shapes.contains_key(name));
+    }
+
+    let dequant_out = dir.path().join("dequant.safetensors");
+    let summary = dequantize_safetensors(
+        Path::new(&result.variants[4].artifact),
+        &dequant_out,
+        INT4_BLOCK_SIZE,
+    )
+    .unwrap();
+    assert_eq!(summary.dequantized_fp16, 3);
+    assert_eq!(summary.dequantized_int4, 1);
+    assert_eq!(summary.passthrough, 1);
+
+    let report = fs::read_to_string(&result.report_path).unwrap();
+    assert!(
+        report.contains("- **Keep FP16:** `norm, head` (3 tensors kept in `F16` for INT8/INT4)")
+    );
+
+    let saved: CrushResult =
+        serde_json::from_str(&fs::read_to_string(&result.results_path).unwrap()).unwrap();
+    assert_eq!(saved.keep_fp16_patterns, vec!["norm", "head"]);
+    assert_eq!(saved.fp16_kept_tensors, result.fp16_kept_tensors);
+}
+
+#[test]
+fn test_keep_fp16_empty_matches_default_behavior() {
+    let dir = TempDir::new("crushml_keep_fp16_empty");
+    let result = run_crush(&CrushConfig {
+        demo: true,
+        output_dir: dir.path().join("out"),
+        keep_fp16: Vec::new(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert!(result.keep_fp16_patterns.is_empty());
+    assert!(result.fp16_kept_tensors.is_empty());
+
+    let report = fs::read_to_string(&result.report_path).unwrap();
+    assert!(!report.contains("**Keep FP16:**"));
+
+    let int4_file =
+        read_safetensors_with_metadata(Path::new(&result.variants[4].artifact)).unwrap();
+    assert!(!int4_file.metadata.contains_key(KEEP_FP16_METADATA_KEY));
+}
+
+#[test]
+fn test_keep_fp16_all_float_tensors_matches_fp16_metrics() {
+    let dir = TempDir::new("crushml_keep_fp16_all");
+    let result = run_crush(&CrushConfig {
+        demo: true,
+        output_dir: dir.path().join("out"),
+        keep_fp16: vec!["layer".into(), "head".into()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(result.fp16_kept_tensors.len(), 6);
+    let fp16 = &result.variants[1];
+    for variant in &result.variants[2..5] {
+        assert_eq!(variant.cosine_sim, fp16.cosine_sim);
+        assert_eq!(variant.sqnr_db, fp16.sqnr_db);
+        assert_eq!(variant.rmse, fp16.rmse);
+        assert_eq!(variant.max_abs_diff, fp16.max_abs_diff);
+        assert_eq!(variant.flipped_samples, fp16.flipped_samples);
+
+        let file = read_safetensors_with_metadata(Path::new(&variant.artifact)).unwrap();
+        assert!(!file.tensors.iter().any(|t| t.name.ends_with(".scale")));
+        assert!(file.tensors.iter().all(|t| t.dtype == DType::F16));
+    }
+}
+
+#[test]
+fn test_cli_keep_fp16_flag_and_validation() {
+    let dir = TempDir::new("crushml_cli_keep_fp16");
+
+    let ok = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--keep-fp16", "Head", "--json", "--output"])
+        .arg(dir.path().join("ok"))
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: CrushResult = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(parsed.keep_fp16_patterns, vec!["head"]);
+    assert_eq!(parsed.fp16_kept_tensors, vec!["head.weight", "head.bias"]);
+
+    let bad_empty = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--keep-fp16", "head,", "--output"])
+        .arg(dir.path().join("bad_empty"))
+        .output()
+        .unwrap();
+    assert_eq!(bad_empty.status.code(), Some(2));
+
+    let bad_gguf = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args([
+            "run",
+            "--demo",
+            "--format",
+            "gguf",
+            "--keep-fp16",
+            "head",
+            "--output",
+        ])
+        .arg(dir.path().join("bad_gguf"))
+        .output()
+        .unwrap();
+    assert_eq!(bad_gguf.status.code(), Some(2));
+}
+
+#[test]
+fn test_cli_inspect_sort_and_top() {
+    let dir = TempDir::new("crushml_cli_inspect_sort_top");
+    let model = dir.path().join("model.safetensors");
+    let tensors = [
+        // 16 params, 64 bytes (largest byte size, fewer params than z_i8)
+        TensorData::from_f32("b_f32", vec![4, 4], &[0.5; 16]),
+        // 24 params, 24 bytes (most params, smallest non-zero byte size)
+        TensorData {
+            name: "z_i8".into(),
+            dtype: DType::I8,
+            shape: vec![24],
+            raw: vec![0u8; 24],
+        },
+        // 16 params, 32 bytes (ties params with b_f32, broken by bytes desc)
+        TensorData {
+            name: "a_f16".into(),
+            dtype: DType::F16,
+            shape: vec![16],
+            raw: vec![0u8; 32],
+        },
+    ];
+    write_safetensors(&model, &tensors, None).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_crushml");
+    let run_names = |extra: &[&str]| -> (serde_json::Value, Vec<String>) {
+        let out = Command::new(bin)
+            .args(["inspect"])
+            .arg(&model)
+            .arg("--json")
+            .args(extra)
+            .output()
+            .expect("run crushml inspect");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let names = summary["top_tensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        (summary, names)
+    };
+
+    // Full checkpoint aggregates are preserved across every sort/top combination.
+    let check_totals = |summary: &serde_json::Value| {
+        assert_eq!(summary["tensor_count"], 3);
+        assert_eq!(summary["total_params"], 16 + 24 + 16);
+        assert_eq!(summary["total_bytes"], 64 + 24 + 32);
+        assert_eq!(summary["dtype_totals"].as_array().unwrap().len(), 3);
+    };
+
+    let (summary, names) = run_names(&["--sort", "size"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["b_f32", "a_f16", "z_i8"]);
+
+    let (summary, names) = run_names(&["--sort", "params"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["z_i8", "b_f32", "a_f16"]);
+
+    let (summary, names) = run_names(&["--sort", "name"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["a_f16", "b_f32", "z_i8"]);
+
+    let (summary, names) = run_names(&["--sort", "params", "--top", "2"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["z_i8", "b_f32"]);
+
+    let (summary, names) = run_names(&["--top", "0"]);
+    check_totals(&summary);
+    assert!(names.is_empty());
+
+    let (summary, names) = run_names(&["--sort", "name", "--top", "100"]);
+    check_totals(&summary);
+    assert_eq!(names, vec!["a_f16", "b_f32", "z_i8"]);
+
+    // Text output reflects sort heading and truncation.
+    let text_params = Command::new(bin)
+        .args(["inspect"])
+        .arg(&model)
+        .args(["--sort", "params", "--top", "1"])
+        .output()
+        .expect("run crushml inspect text --sort params --top 1");
+    assert!(text_params.status.success());
+    let stdout = String::from_utf8(text_params.stdout).unwrap();
+    assert!(
+        stdout.contains("Tensors sorted by params (1 of 3):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("z_i8"), "{stdout}");
+    assert!(!stdout.contains("b_f32"), "{stdout}");
+    assert!(!stdout.contains("a_f16"), "{stdout}");
+
+    let text_name = Command::new(bin)
+        .args(["inspect"])
+        .arg(&model)
+        .args(["--sort", "name", "--top", "1"])
+        .output()
+        .expect("run crushml inspect text --sort name --top 1");
+    assert!(text_name.status.success());
+    let stdout = String::from_utf8(text_name.stdout).unwrap();
+    assert!(
+        stdout.contains("Tensors sorted by name (1 of 3):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("a_f16"), "{stdout}");
+    assert!(!stdout.contains("b_f32"), "{stdout}");
+    assert!(!stdout.contains("z_i8"), "{stdout}");
+
+    // Invalid flag values rejected by clap with exit code 2.
+    for args in [
+        &["--sort", "bogus"][..],
+        &["--top", "notanumber"][..],
+        &["--top", "-1"][..],
+    ] {
+        let bad = Command::new(bin)
+            .args(["inspect"])
+            .arg(&model)
+            .args(args)
+            .output()
+            .expect("run crushml inspect with invalid flags");
+        assert_eq!(bad.status.code(), Some(2), "args={args:?}");
+        assert!(bad.stdout.is_empty(), "args={args:?}");
+    }
 }
 
 #[test]
