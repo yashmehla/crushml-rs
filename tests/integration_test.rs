@@ -4360,3 +4360,74 @@ fn skip_1d_preserves_or_improves_int8_and_int4_cosine_similarity() {
         );
     }
 }
+
+#[test]
+fn skip_1d_preserves_original_dtype_and_bytes_in_int8_and_int4() {
+    let output_dir = TempDir::new("crushml_skip1d_exact");
+
+    let result = run_crush(&CrushConfig {
+        demo: true,
+        skip_1d: true,
+        output_dir: output_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let baseline = result
+        .variants
+        .iter()
+        .find(|v| v.variant == "fp32_baseline")
+        .expect("FP32 baseline must exist");
+
+    let original = read_safetensors(Path::new(&baseline.artifact)).unwrap();
+
+    let one_d: Vec<_> = original
+        .iter()
+        .filter(|tensor| tensor.shape.len() <= 1)
+        .collect();
+
+    assert!(
+        !one_d.is_empty(),
+        "Demo fixture must contain a 1D or scalar tensor"
+    );
+
+    for variant in ["int8_tensor", "int8_channel", "int4_packed"] {
+        let report = result
+            .variants
+            .iter()
+            .find(|v| v.variant == variant)
+            .unwrap_or_else(|| panic!("Missing {variant}"));
+
+        let output = read_safetensors(Path::new(&report.artifact)).unwrap();
+
+        for original_tensor in &one_d {
+            let preserved = output
+                .iter()
+                .find(|tensor| tensor.name == original_tensor.name)
+                .unwrap_or_else(|| panic!("{variant}: missing tensor {}", original_tensor.name));
+
+            assert_eq!(
+                preserved.dtype, original_tensor.dtype,
+                "{variant}: dtype changed for {}",
+                original_tensor.name
+            );
+
+            assert_eq!(
+                preserved.shape, original_tensor.shape,
+                "{variant}: shape changed for {}",
+                original_tensor.name
+            );
+
+            assert_eq!(
+                preserved.raw, original_tensor.raw,
+                "{variant}: bytes changed for {}",
+                original_tensor.name
+            );
+        }
+
+        println!(
+            "PASS: {variant} preserved {} low-dimensional tensors",
+            one_d.len()
+        );
+    }
+}

@@ -986,7 +986,11 @@ fn run_crush_with_source(
                     decode_f32(&info.dtype, &info.name, raw)?,
                     info.shape.clone(),
                     info.name.clone(),
-                    raw.to_vec(),
+                    if config.skip_1d && info.shape.len() <= 1 {
+                        Some(raw.to_vec())
+                    } else {
+                        None
+                    },
                 ))
             })?;
         let shape = &shape;
@@ -1011,7 +1015,11 @@ fn run_crush_with_source(
         let (recon, latency_raws) = if skip_1d {
             for variant in [INT8_TENSOR, INT8_CHANNEL, INT4] {
                 if let Some(writer) = writers[variant].as_mut() {
-                    writer.push(&original_raw)?;
+                    writer.push(
+                        original_raw
+                            .as_deref()
+                            .expect("1D tensor bytes must be preserved when skipping"),
+                    )?;
                 }
             }
             (
