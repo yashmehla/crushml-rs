@@ -173,6 +173,7 @@ The recommended variant still uses the existing cosine-drop budget.
 | Root and subcommands | `-h`, `--help` | Print help for the current command. |
 | run | `-o`, `--output <DIR>` | Write artifacts and reports here (default `.crushml`). |
 | run | `--format <FORMAT>` | Set the output artifact format: `safetensors` (default) or `gguf`. `gguf` does not support `--ui`, `--max-drop`, `--threads`, `--mmap`, or `--block-size`. |
+| run | `--gguf-types <TYPES>` | Select GGUF encodings in output order. Requires `--format gguf`. Defaults to `q4_0,q8_0`. |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
 | diff | `--min-cosine <F64>` | Fail the comparison if a comparable tensor has cosine similarity below this limit. |
 | diff | `--max-abs <F64>` | Fail the comparison if a comparable tensor has a greater maximum absolute difference. |
@@ -259,10 +260,15 @@ path is accepted (`run`, `run --format gguf` and `diff`):
 
 ## GGUF Export
 
-Export SafeTensors weights using Q4_0 and Q8_0 quantization.
+Export SafeTensors weights using Q4_0 and Q8_0 by default, or choose which encodings to compare.
 
     crushml run model.safetensors --format gguf
-    crushml run --demo --format gguf --json
+    crushml run model.safetensors --format gguf --gguf-types q4_0,q4_1,q8_0,q8_1
+    crushml run --demo --format gguf --gguf-types q8_0,q4_1 --json
+
+Pass one or more of `q4_0`, `q4_1`, `q8_0`, and `q8_1` in the order you want them reported. Empty, unknown, or duplicate entries cause the command to exit before writing files.
+
+`Q8_1` is an intermediate GGML dot-product format. For fidelity checks, `crushml` reconstructs its elements as `q * d` and reports `cosine_similarity` and `max_abs_diff` for each file.
 
 SafeTensors remains the default format. GGUF export produces tensor containers, not inference-ready models.
 
