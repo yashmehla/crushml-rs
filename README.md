@@ -302,7 +302,8 @@ Writes `model_fp16.onnx`, `model_int8_tensor.onnx` and `model_int8_channel.onnx`
 
 - `FP16` stores the weights as `FLOAT16` and casts them back with `Cast` (opset 9+).
 - `INT8` is weight-only QDQ: `INT8` weights read through `DequantizeLinear` (opset 10+ per tensor, 13+ per channel, along axis 0). Activations are not quantized, so no `QuantizeLinear` nodes are added.
-- Only finite `FLOAT`/`FLOAT16` initializers of rank 2 or higher are rewritten. Biases, scalars, graph inputs, `Constant` nodes and subgraph initializers stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
+- Only finite `FLOAT`/`FLOAT16` tensors of rank 2 or higher are rewritten, in initializers and in the `value` of `Constant` nodes. Biases, scalars and graph inputs stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
+- The subgraphs of `If`, `Loop` and `Scan` are included, up to 32 graphs deep. A weight in one is reported as `<output>:<attribute>:<name>`, for example `y:then_branch:w`, because two branches can use the same name. Sparse tensors and the bodies of model-local functions are left alone.
 - A variant the model cannot support is skipped with a warning. Models before IR version 4, and models with external data files, are not supported.
 - The metrics compare the rewritten weights with the originals, decoded from each written file. Accuracy is not measured, and the INT4, `--mmap` and GGUF options do not apply.
 
@@ -315,7 +316,7 @@ crushml diff model.onnx .crushml/run-1735550000/model_int8_channel.onnx --min-co
 - Tensors are matched by the name the operators use. A quantized weight is one row with its decoded values, so `w` is compared with `w` and not with `w__quantized`. Its dtype is the stored one (`F16` or `I8`), and its size includes scale and zero point.
 - This follows `Cast`, and `INT8` `DequantizeLinear` with zero point 0 along axis 0 or per tensor. Weights quantized in another way are compared as they are stored.
 - Types without numeric support, such as `STRING`, are only checked for equal data.
-- `Constant` nodes, sparse initializers and subgraphs are not compared, and neither are the operators.
+- `Constant` nodes are compared if they hold a float tensor of rank 2 or higher, and subgraphs are included. Sparse initializers and the operators are not compared.
 - An `.onnx` model cannot be compared with a `.safetensors` checkpoint.
 
 ## Regenerate loaders from a saved run
