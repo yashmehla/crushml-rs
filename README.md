@@ -302,11 +302,13 @@ Bash and PowerShell commands enable completions for the current session.
 
 ## Library Usage
 
-Two runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
+Four runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
 
 ```bash
 cargo run --example demo_sweep             # demo sweep; writes artifacts under .crushml/
 cargo run --example safetensors_roundtrip  # write a .safetensors file, read it back, compare
+cargo run --example diff_checkpoints       # compare two checkpoints
+cargo run --example gguf_roundtrip         # export to GGUF and read it back
 ```
 
 ```rust
