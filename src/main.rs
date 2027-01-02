@@ -488,8 +488,12 @@ fn main() {
                     println!("GGUF export: {} tensors", result.tensor_count);
                     for artifact in result.artifacts {
                         println!(
-                            "{}: {} bytes ({})",
-                            artifact.quantization, artifact.size_bytes, artifact.path
+                            "{}: {} bytes | cosine {:.6} | max_abs_diff {:.6} ({})",
+                            artifact.quantization,
+                            artifact.size_bytes,
+                            artifact.cosine_similarity,
+                            artifact.max_abs_diff,
+                            artifact.path
                         );
                     }
                 }

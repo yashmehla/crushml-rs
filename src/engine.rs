@@ -994,6 +994,39 @@ pub struct GgufArtifact {
     pub quantization: String,
     pub path: String,
     pub size_bytes: u64,
+    pub cosine_similarity: f64,
+    pub max_abs_diff: f64,
+}
+
+fn gguf_artifact_fidelity(path: &Path, tensors: &[TensorData]) -> Result<(f64, f64), String> {
+    let parsed = crate::gguf_reader::read_gguf(path)?;
+    let mut drift = Drift::default();
+
+    for orig in tensors {
+        if !orig.dtype.is_float() {
+            continue;
+        }
+        let exported = parsed
+            .tensor(&orig.name)
+            .ok_or_else(|| format!("Exported GGUF missing tensor '{}'", orig.name))?;
+        let base = orig.to_f32()?;
+        let recon = exported.to_f32()?;
+        if base.len() != recon.len() {
+            return Err(format!(
+                "Exported GGUF tensor '{}' length mismatch: expected {}, got {}",
+                orig.name,
+                base.len(),
+                recon.len()
+            ));
+        }
+        drift.add(&base, &recon);
+    }
+
+    if drift.sample_count == 0 {
+        return Ok((1.0, 0.0));
+    }
+
+    Ok((round6(drift.cosine()), round6(drift.max_abs_diff)))
 }
 
 /// Summary of a GGUF export operation.
@@ -1050,11 +1083,14 @@ pub fn run_gguf_export(config: &CrushConfig) -> Result<GgufExportResult, String>
         ] {
             let path = run_dir.join(filename);
             let size_bytes = write_gguf(&path, &tensors, quantization)?;
+            let (cosine_similarity, max_abs_diff) = gguf_artifact_fidelity(&path, &tensors)?;
 
             artifacts.push(GgufArtifact {
                 quantization: name.to_string(),
                 path: path.display().to_string(),
                 size_bytes,
+                cosine_similarity,
+                max_abs_diff,
             });
         }
 
