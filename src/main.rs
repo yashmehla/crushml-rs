@@ -124,7 +124,7 @@ enum Commands {
         /// Output artifact format.
         #[arg(long, value_enum, default_value = "safetensors")]
         format: ExportFormat,
-        /// Comma-separated GGUF quantization types to export (q4_0, q4_1, q8_0, q8_1; requires --format gguf).
+        /// Comma-separated GGUF quantization types to export (q4_0, q4_1, q5_0, q8_0, q8_1; requires --format gguf).
         #[arg(long, value_name = "TYPES")]
         gguf_types: Option<String>,
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
