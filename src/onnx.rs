@@ -414,10 +414,12 @@ struct Model<'a> {
     ir_version: u64,
     /// Version of the default `ai.onnx` operator set, 0 if not imported.
     opset: u64,
+    opset_imports: Vec<(&'a str, u64)>,
 }
 
 fn parse_model(bytes: &[u8]) -> Result<Model<'_>, String> {
     let fields = parse(bytes)?;
+    let mut opset_imports = Vec::new();
     let (mut graph, mut ir_version, mut opset) = (None, 0, 0);
     for f in &fields {
         match f.number {
@@ -432,6 +434,7 @@ fn parse_model(bytes: &[u8]) -> Result<Model<'_>, String> {
                         _ => {}
                     }
                 }
+                opset_imports.push((domain, version));
                 if domain.is_empty() || domain == "ai.onnx" {
                     opset = version;
                 }
@@ -440,11 +443,13 @@ fn parse_model(bytes: &[u8]) -> Result<Model<'_>, String> {
         }
     }
     let graph = parse(graph.ok_or_else(|| "Not an ONNX model: it has no graph".to_string())?)?;
+    opset_imports.sort_unstable();
     Ok(Model {
         fields,
         graph,
         ir_version,
         opset,
+        opset_imports,
     })
 }
 
@@ -484,6 +489,7 @@ struct Node<'a> {
 }
 
 /// An attribute name, with the position in the list for an attribute with several graphs.
+#[derive(PartialEq, Eq)]
 struct Label<'a>(&'a str, Option<usize>);
 
 impl std::fmt::Display for Label<'_> {
@@ -549,6 +555,10 @@ fn parse_node(buf: &[u8]) -> Result<Node<'_>, String> {
 }
 
 impl<'a> Node<'a> {
+    fn is_conversion(&self) -> bool {
+        matches!(self.domain, "" | "ai.onnx") && matches!(self.op, "Cast" | "DequantizeLinear")
+    }
+
     /// The tensor of a `Constant` node, named after the node's output.
     fn constant(&self) -> Result<Option<Tensor<'a>>, String> {
         match (self.value, self.outputs.as_slice()) {
@@ -1053,8 +1063,8 @@ fn add_used_names(graph: &[Field], depth: usize, used: &mut HashSet<String>) -> 
                     add_used_names(&parse(bytes)?, nested(depth)?, used)?;
                 }
             }
-            5 => {
-                used.insert(name_of(f.bytes()?, 8)?.to_string());
+            5 | 15 => {
+                used.insert(initializer_name(f)?.to_string());
             }
             11..=13 => {
                 used.insert(name_of(f.bytes()?, 1)?.to_string());
@@ -1310,6 +1320,119 @@ impl Rewriter<'_> {
     }
 }
 
+/// Check the graph invariants that must survive a weight rewrite. This is not a
+/// general ONNX checker: unchanged operators, types and shapes are not validated.
+pub fn validate_rewritten_graph(
+    original_bytes: &[u8],
+    rewritten_bytes: &[u8],
+) -> Result<(), String> {
+    validate_rewrite(
+        &parse_model(original_bytes)?,
+        &parse_model(rewritten_bytes)?,
+    )
+}
+
+fn validate_rewrite(original: &Model, rewritten: &Model) -> Result<(), String> {
+    if original.opset_imports != rewritten.opset_imports {
+        return Err("ONNX rewrite changed opset imports".into());
+    }
+    validate_scope(&original.graph, &rewritten.graph, &mut Vec::new())
+}
+
+fn validate_scope<'a>(
+    original: &[Field],
+    rewritten: &[Field<'a>],
+    visible: &mut Vec<HashSet<&'a str>>,
+) -> Result<(), String> {
+    fn names<'a>(fields: &[Field<'a>], number: u64) -> Result<Vec<&'a str>, String> {
+        fields
+            .iter()
+            .filter(|f| f.number == number)
+            .map(|f| name_of(f.bytes()?, 1))
+            .collect()
+    }
+    let inputs = names(rewritten, 11)?;
+    if names(original, 11)? != inputs {
+        return Err("ONNX rewrite changed graph inputs".into());
+    }
+    if names(original, 12)? != names(rewritten, 12)? {
+        return Err("ONNX rewrite changed graph outputs".into());
+    }
+
+    let mut values = HashSet::new();
+    for f in rewritten.iter().filter(|f| matches!(f.number, 5 | 15)) {
+        let name = initializer_name(f)?;
+        if !values.insert(name) {
+            return Err(format!("Duplicate initializer '{name}'"));
+        }
+    }
+    values.extend(inputs); // An initializer may supply the default for a graph input.
+    visible.push(values);
+
+    let mut existing = HashSet::new();
+    let mut children = Vec::new();
+    for f in original.iter().filter(|f| f.number == 1) {
+        let raw = f.bytes()?;
+        let node = parse_node(raw)?;
+        if node.is_conversion() {
+            existing.insert(raw);
+        }
+        children.extend(node.graphs);
+    }
+    // The rewrite may insert conversion or Constant nodes but never reorders
+    // the nodes/attributes containing subgraphs. Each sibling gets its own scope.
+    let mut children = children.into_iter();
+    for f in rewritten.iter().filter(|f| f.number == 1) {
+        let raw = f.bytes()?;
+        let node = parse_node(raw)?;
+        if node.is_conversion() && !existing.contains(raw) {
+            let required = if node.op == "Cast" { 1 } else { 2 };
+            if node.inputs.len() < required || node.inputs[..required].contains(&"") {
+                return Err(format!("{} is missing a required input", node.op));
+            }
+            for input in node.inputs.iter().filter(|name| !name.is_empty()) {
+                if !visible.iter().rev().any(|scope| scope.contains(input)) {
+                    return Err(format!("{} references undefined input '{input}'", node.op));
+                }
+            }
+        }
+        for (label, graph) in node.graphs {
+            let (old_label, old_graph) = children.next().ok_or("ONNX rewrite added a subgraph")?;
+            if old_label != label {
+                return Err(format!(
+                    "ONNX rewrite changed subgraph '{old_label}' to '{label}'"
+                ));
+            }
+            nested(visible.len())?;
+            validate_scope(&parse(old_graph)?, &parse(graph)?, visible)?;
+        }
+        let local = visible.last_mut().expect("the current graph scope");
+        for output in node.outputs.into_iter().filter(|name| !name.is_empty()) {
+            if !local.insert(output) {
+                return Err(format!("Duplicate definition of node output '{output}'"));
+            }
+        }
+    }
+    if children.next().is_some() {
+        return Err("ONNX rewrite removed a subgraph".into());
+    }
+    visible.pop();
+    Ok(())
+}
+
+/// Sparse initializers take their name from the values tensor (field 1).
+fn initializer_name<'a>(f: &Field<'a>) -> Result<&'a str, String> {
+    if f.number == 15 {
+        for sparse in parse(f.bytes()?)? {
+            if sparse.number == 1 {
+                return name_of(sparse.bytes()?, 8);
+            }
+        }
+        return Err(malformed("sparse initializer without values"));
+    }
+    name_of(f.bytes()?, 8)
+}
+
 /// Rewrite the quantizable weights of a model and return the new model's bytes.
 ///
 /// `FP16` leaves tensors that are already `FLOAT16`, or too large for it, unchanged.
@@ -1366,5 +1489,6 @@ pub(crate) fn quantize_with_keep(
             out.extend_from_slice(f.raw);
         }
     }
+    validate_rewrite(&model, &parse_model(&out)?)?;
     Ok(out)
 }
