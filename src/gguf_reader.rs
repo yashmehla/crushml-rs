@@ -9,8 +9,9 @@ use std::fs;
 use std::path::Path;
 
 use half::f16;
+use serde::Serialize;
 
-use crate::safetensors::{DType, TensorData};
+use crate::safetensors::{write_safetensors, DType, TensorData};
 
 const MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
@@ -207,6 +208,148 @@ pub fn dequantize_q4_1(raw: &[u8]) -> Vec<f32> {
         out.extend(block[4..].iter().map(|&b| value(b >> 4)));
     }
     out
+}
+
+/// Summary returned by [`gguf_to_safetensors`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GgufConversionSummary {
+    /// Total number of tensors written to the output `.safetensors` file.
+    pub tensor_count: usize,
+    /// Number of block-quantized tensors (`Q4_0`, `Q4_1`, `Q8_0`, `Q8_1`) dequantized to `F32`.
+    ///
+    /// Unquantized plain tensors preserved with their original dtype and raw bytes are
+    /// excluded from this count.
+    pub converted_count: usize,
+    /// Total size of the written `.safetensors` file in bytes.
+    pub bytes_written: u64,
+}
+
+fn paths_refer_to_same_file(input: &Path, output: &Path) -> bool {
+    if input == output {
+        return true;
+    }
+    match (fs::canonicalize(input), fs::canonicalize(output)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn checked_element_count(name: &str, shape: &[usize]) -> Result<usize, String> {
+    shape.iter().try_fold(1_usize, |acc, &dim| {
+        acc.checked_mul(dim)
+            .ok_or_else(|| format!("Tensor '{name}' has overflowing shape {shape:?}"))
+    })
+}
+
+/// Convert a `.gguf` file into a `.safetensors` file.
+///
+/// # Supported formats and dtype mapping
+///
+/// - Block-quantized tensors are dequantized to `F32` (lossy relative to the original
+///   pre-quantized floating-point weights) via [`GgufTensor::to_f32`]:
+///   - `Q4_0` → `F32`
+///   - `Q4_1` → `F32`
+///   - `Q8_0` → `F32`
+///   - `Q8_1` → `F32` (element reconstruction `q * d`; auxiliary sum `s` is ignored)
+/// - Supported plain tensors keep their exact [`DType`] and raw bytes without float
+///   conversion (`F32`, `F16`, `BF16`, `F64`, `I8`, `I16`, `I32`, `I64` from GGUF files).
+/// - Tensor names, logical row-major shapes (without double-reversing GGUF file order),
+///   and element counts are preserved.
+///
+/// # Summary
+///
+/// [`GgufConversionSummary::converted_count`] counts only block-quantized tensors
+/// dequantized to `F32`; plain passthrough tensors are counted in `tensor_count` only.
+///
+/// # Errors, overwrite behavior, metadata, and memory
+///
+/// - Rejects colliding input/output paths (note: hard-linked aliases are not detected via
+///   portable `std` metadata), malformed/truncated/unsupported GGUF files, duplicate tensor
+///   names, the reserved safetensors `__metadata__` key, and shape/byte-length mismatches.
+/// - All input parsing, validation, and conversion finish **before** calling
+///   [`write_safetensors`], so invalid inputs leave any existing destination untouched.
+///   Once validation succeeds, [`write_safetensors`] creates or overwrites `output`
+///   directly (publication is **not** atomic on mid-write filesystem errors).
+/// - GGUF metadata is intentionally omitted because its typed values (scalars, bools,
+///   arrays) have no lossless standard mapping to safetensors string-only `__metadata__`.
+/// - This is **not** a streaming conversion: [`read_gguf`] loads the entire input into
+///   memory and conversion materializes all output tensors before writing.
+pub fn gguf_to_safetensors(input: &Path, output: &Path) -> Result<GgufConversionSummary, String> {
+    if paths_refer_to_same_file(input, output) {
+        return Err(format!(
+            "Input and output paths refer to the same file: {}",
+            input.display()
+        ));
+    }
+
+    let file = read_gguf(input)?;
+    let mut seen_names = HashSet::with_capacity(file.tensors.len());
+    let mut out_tensors = Vec::with_capacity(file.tensors.len());
+    let mut converted_count = 0_usize;
+
+    for tensor in file.tensors {
+        if tensor.name == "__metadata__" {
+            return Err("Tensor name '__metadata__' is reserved by the safetensors format".into());
+        }
+        if !seen_names.insert(tensor.name.clone()) {
+            return Err(format!("Duplicate GGUF tensor '{}'", tensor.name));
+        }
+
+        let expected_elems = checked_element_count(&tensor.name, &tensor.shape)?;
+
+        match &tensor.dtype {
+            GgufType::Q4_0 | GgufType::Q4_1 | GgufType::Q8_0 | GgufType::Q8_1 => {
+                let expected_bytes = data_size(&tensor)?;
+                if tensor.raw.len() as u64 != expected_bytes {
+                    return Err(format!(
+                        "Tensor '{}' has {} raw bytes, expected {expected_bytes}",
+                        tensor.name,
+                        tensor.raw.len()
+                    ));
+                }
+                let values = tensor.to_f32()?;
+                if values.len() != expected_elems {
+                    return Err(format!(
+                        "Tensor '{}' decoded {} values, expected {expected_elems} for shape {:?}",
+                        tensor.name,
+                        values.len(),
+                        tensor.shape
+                    ));
+                }
+                out_tensors.push(TensorData::from_f32(tensor.name, tensor.shape, &values));
+                converted_count += 1;
+            }
+            GgufType::Plain(dtype) => {
+                let expected_bytes = expected_elems
+                    .checked_mul(dtype.size_bytes())
+                    .ok_or_else(|| format!("Tensor '{}' byte length overflow", tensor.name))?;
+                if tensor.raw.len() != expected_bytes {
+                    return Err(format!(
+                        "Tensor '{}' has {} raw bytes, expected {expected_bytes} for {:?} shape {:?}",
+                        tensor.name,
+                        tensor.raw.len(),
+                        dtype,
+                        tensor.shape
+                    ));
+                }
+                out_tensors.push(TensorData {
+                    name: tensor.name,
+                    dtype: dtype.clone(),
+                    shape: tensor.shape,
+                    raw: tensor.raw,
+                });
+            }
+        }
+    }
+
+    let tensor_count = out_tensors.len();
+    let bytes_written = write_safetensors(output, &out_tensors, None)?;
+
+    Ok(GgufConversionSummary {
+        tensor_count,
+        converted_count,
+        bytes_written,
+    })
 }
 
 /// Parse a `.gguf` file from disk.

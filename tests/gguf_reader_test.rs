@@ -1,10 +1,16 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crushml::gguf::{write_gguf, GgufQuantization};
 use crushml::gguf_reader::{
-    dequantize_q4_0, dequantize_q4_1, dequantize_q8_0, dequantize_q8_1, parse_gguf, read_gguf,
-    GgufType, MetaValue, BLOCK_LEN,
+    dequantize_q4_0, dequantize_q4_1, dequantize_q8_0, dequantize_q8_1, gguf_to_safetensors,
+    parse_gguf, read_gguf, GgufType, MetaValue, BLOCK_LEN,
 };
 use crushml::quantize::{cosine_similarity, max_abs_diff};
-use crushml::safetensors::DType;
-use half::f16;
+use crushml::safetensors::{read_safetensors, write_safetensors, DType, TensorData};
+use half::{bf16, f16};
 
 const F32: u32 = 0;
 const Q4_0: u32 = 2;
@@ -496,6 +502,392 @@ fn damaged_files_never_panic() {
             let mut bad = good.clone();
             bad[i] = value;
             let _ = parse_gguf(&bad);
+        }
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mixed_round_trip_tensors() -> Vec<TensorData> {
+    // Non-square 2D weight with negative and positive values.
+    let w2d: Vec<f32> = (0..128)
+        .map(|i| (i as f32 * 0.29).sin() * 1.2 + (i as f32 * 0.07).cos() * 0.4)
+        .collect();
+    // Non-square 3D weight with asymmetric positive/negative blocks (checks no double reverse).
+    let w3d: Vec<f32> = (0..192)
+        .map(|i| {
+            let block = i / 32;
+            let offset = (i % 32) as f32 * 0.1;
+            match block % 3 {
+                0 => 2.0 + offset,
+                1 => -5.0 + offset,
+                _ => -1.5 + offset * 0.8,
+            }
+        })
+        .collect();
+    let zeros = vec![0.0_f32; 64];
+    let bias = vec![0.25_f32, -1.5, 3.0, 0.0, 0.75];
+    let f16_raw: Vec<u8> = [0.5_f32, -2.25, 1.0, 0.0]
+        .into_iter()
+        .flat_map(|v| f16::from_f32(v).to_le_bytes())
+        .collect();
+    // Values beyond f32 precision to guarantee plain integers never pass through f32.
+    let i64_raw: Vec<u8> = [
+        0_i64,
+        1,
+        -42,
+        i64::MAX - 1,
+        i64::MIN + 3,
+        123_456_789_012_345,
+    ]
+    .into_iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+    let i32_raw: Vec<u8> = [i32::MIN, -7, 0, i32::MAX]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+
+    vec![
+        TensorData::from_f32("attn.proj.weight", vec![2, 64], &w2d),
+        TensorData::from_f32("mlp.tensor3d.weight", vec![2, 3, 32], &w3d),
+        TensorData::from_f32("zero.weight", vec![2, 32], &zeros),
+        TensorData::from_f32("attn.bias", vec![5], &bias),
+        TensorData {
+            name: "norm.scale_f16".into(),
+            dtype: DType::F16,
+            shape: vec![4],
+            raw: f16_raw,
+        },
+        TensorData {
+            name: "embeddings.position_ids".into(),
+            dtype: DType::I64,
+            shape: vec![2, 3],
+            raw: i64_raw,
+        },
+        TensorData {
+            name: "routing.indices".into(),
+            dtype: DType::I32,
+            shape: vec![4],
+            raw: i32_raw,
+        },
+    ]
+}
+
+#[test]
+fn round_trips_all_quantization_formats_with_expected_fidelity() {
+    let dir = TempDir::new("crushml_gguf_rt_all");
+    let original = mixed_round_trip_tensors();
+    let orig_st = dir.path().join("original.safetensors");
+    write_safetensors(&orig_st, &original, None).unwrap();
+
+    // (format, label, min_cosine, max_diff_2d, max_diff_3d)
+    let cases = [
+        (GgufQuantization::Q4_0, "q4_0", 0.99, 0.25, 0.85),
+        (GgufQuantization::Q4_1, "q4_1", 0.995, 0.16, 0.25),
+        (GgufQuantization::Q8_0, "q8_0", 0.9999, 0.02, 0.06),
+        (GgufQuantization::Q8_1, "q8_1", 0.9999, 0.02, 0.06),
+    ];
+
+    for (quant, label, min_cosine, max_diff_2d, max_diff_3d) in cases {
+        let gguf_path = dir.path().join(format!("model_{label}.gguf"));
+        let restored_path = dir.path().join(format!("restored_{label}.safetensors"));
+        write_gguf(&gguf_path, &original, quant).unwrap();
+
+        let summary = gguf_to_safetensors(&gguf_path, &restored_path).unwrap();
+        let file_len = fs::metadata(&restored_path).unwrap().len();
+        assert_eq!(summary.tensor_count, original.len(), "{label}");
+        assert_eq!(summary.converted_count, 3, "{label}");
+        assert_eq!(summary.bytes_written, file_len, "{label}");
+
+        let json_summary = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json_summary["tensor_count"], original.len());
+        assert_eq!(json_summary["converted_count"], 3);
+        assert_eq!(json_summary["bytes_written"], file_len);
+
+        let gguf_file = read_gguf(&gguf_path).unwrap();
+        let restored = read_safetensors(&restored_path).unwrap();
+        assert_eq!(restored.len(), original.len(), "{label}");
+
+        for orig in &original {
+            let got = restored
+                .iter()
+                .find(|t| t.name == orig.name)
+                .unwrap_or_else(|| panic!("{label}: missing {}", orig.name));
+            assert_eq!(got.shape, orig.shape, "{label} shape {}", orig.name);
+            assert_eq!(got.numel(), orig.numel(), "{label} numel {}", orig.name);
+
+            if matches!(
+                orig.name.as_str(),
+                "attn.proj.weight" | "mlp.tensor3d.weight" | "zero.weight"
+            ) {
+                assert_eq!(got.dtype, DType::F32, "{label} dtype {}", orig.name);
+                // Must match existing GGUF decoder output exactly (zero extra conversion error).
+                let expected_decoded = gguf_file.tensor(&orig.name).unwrap().to_f32().unwrap();
+                let got_vals = got.to_f32().unwrap();
+                assert_eq!(got_vals, expected_decoded, "{label} decode {}", orig.name);
+
+                let orig_vals = orig.to_f32().unwrap();
+                if orig.name == "zero.weight" {
+                    assert!(got_vals.iter().all(|&v| v == 0.0), "{label} zero");
+                } else {
+                    let cos = cosine_similarity(&orig_vals, &got_vals);
+                    let diff = max_abs_diff(&orig_vals, &got_vals);
+                    let diff_limit = if orig.name == "attn.proj.weight" {
+                        max_diff_2d
+                    } else {
+                        max_diff_3d
+                    };
+                    assert!(
+                        cos > min_cosine,
+                        "{label} {} cosine {cos} <= {min_cosine}",
+                        orig.name
+                    );
+                    assert!(
+                        diff <= diff_limit,
+                        "{label} {} max_abs_diff {diff} > {diff_limit}",
+                        orig.name
+                    );
+                }
+            } else {
+                // Plain tensors must keep exact dtype and raw bytes.
+                assert_eq!(got.dtype, orig.dtype, "{label} plain dtype {}", orig.name);
+                assert_eq!(got.raw, orig.raw, "{label} plain bytes {}", orig.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn preserves_all_supported_plain_gguf_dtypes_byte_for_byte() {
+    let dir = TempDir::new("crushml_gguf_plain_dtypes");
+    let gguf_path = dir.path().join("plain.gguf");
+    let out_path = dir.path().join("plain.safetensors");
+
+    let f32_raw: Vec<u8> = [1.5_f32, -2.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let f16_raw: Vec<u8> = [0.5_f32, -1.25]
+        .into_iter()
+        .flat_map(|v| f16::from_f32(v).to_le_bytes())
+        .collect();
+    let bf16_raw: Vec<u8> = [3.0_f32, -4.5]
+        .into_iter()
+        .flat_map(|v| bf16::from_f32(v).to_le_bytes())
+        .collect();
+    let f64_raw: Vec<u8> = [std::f64::consts::PI, -1e-200]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let i8_raw = vec![(-128_i8) as u8, 0, 127];
+    let i16_raw: Vec<u8> = [i16::MIN, 0, i16::MAX]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let i32_raw: Vec<u8> = [i32::MIN, 42, i32::MAX]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let i64_raw: Vec<u8> = [i64::MIN + 1, 0, i64::MAX - 1]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+
+    let bytes = Builder::new()
+        .kv("general.architecture", 8, string("test"))
+        .tensor("t_f32", &[2], 0, f32_raw.clone())
+        .tensor("t_f16", &[2], 1, f16_raw.clone())
+        .tensor("t_i8", &[3], 24, i8_raw.clone())
+        .tensor("t_i16", &[3], 25, i16_raw.clone())
+        .tensor("t_i32", &[3], 26, i32_raw.clone())
+        .tensor("t_i64", &[3], 27, i64_raw.clone())
+        .tensor("t_f64", &[2], 28, f64_raw.clone())
+        .tensor("t_bf16", &[2], 30, bf16_raw.clone())
+        .build();
+    fs::write(&gguf_path, bytes).unwrap();
+
+    let summary = gguf_to_safetensors(&gguf_path, &out_path).unwrap();
+    assert_eq!(summary.tensor_count, 8);
+    assert_eq!(summary.converted_count, 0);
+    assert_eq!(
+        summary.bytes_written,
+        fs::metadata(&out_path).unwrap().len()
+    );
+
+    let restored = read_safetensors(&out_path).unwrap();
+    let expected = [
+        ("t_f32", DType::F32, vec![2], f32_raw),
+        ("t_f16", DType::F16, vec![2], f16_raw),
+        ("t_i8", DType::I8, vec![3], i8_raw),
+        ("t_i16", DType::I16, vec![3], i16_raw),
+        ("t_i32", DType::I32, vec![3], i32_raw),
+        ("t_i64", DType::I64, vec![3], i64_raw),
+        ("t_f64", DType::F64, vec![2], f64_raw),
+        ("t_bf16", DType::BF16, vec![2], bf16_raw),
+    ];
+    for (name, dtype, shape, raw) in expected {
+        let got = restored.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(got.dtype, dtype, "{name}");
+        assert_eq!(got.shape, shape, "{name}");
+        assert_eq!(got.raw, raw, "{name}");
+    }
+}
+
+#[test]
+fn invalid_inputs_and_collisions_preserve_existing_destination() {
+    let dir = TempDir::new("crushml_gguf_conv_errors");
+    let out_path = dir.path().join("existing.safetensors");
+    let sentinel = b"keep-existing-destination";
+    fs::write(&out_path, sentinel).unwrap();
+
+    let bad_cases = [
+        ("truncated_hdr.gguf", b"GGUF\x03\0".to_vec()),
+        (
+            "truncated_payload.gguf",
+            Builder::new().tensor("t", &[64], F32, vec![0; 4]).build(),
+        ),
+        (
+            "unsupported_type.gguf",
+            Builder::new()
+                .tensor("t", &[1], 12, f32_bytes(&[1.0]))
+                .build(),
+        ),
+        (
+            "reserved_metadata.gguf",
+            Builder::new()
+                .tensor("__metadata__", &[1], F32, f32_bytes(&[1.0]))
+                .build(),
+        ),
+        (
+            "duplicate_name.gguf",
+            Builder::new()
+                .tensor("w", &[1], F32, f32_bytes(&[1.0]))
+                .tensor("w", &[1], F32, f32_bytes(&[2.0]))
+                .build(),
+        ),
+    ];
+
+    for (filename, bytes) in bad_cases {
+        let bad_path = dir.path().join(filename);
+        fs::write(&bad_path, bytes).unwrap();
+        assert!(
+            gguf_to_safetensors(&bad_path, &out_path).is_err(),
+            "expected error for {filename}"
+        );
+        assert_eq!(
+            fs::read(&out_path).unwrap(),
+            sentinel,
+            "existing destination must be preserved on {filename}"
+        );
+    }
+
+    // Input/output collision must fail without modifying the input file.
+    let valid_path = dir.path().join("valid.gguf");
+    let valid_bytes = sample();
+    fs::write(&valid_path, &valid_bytes).unwrap();
+    let err = gguf_to_safetensors(&valid_path, &valid_path).unwrap_err();
+    assert!(err.contains("same file"), "unexpected error: {err}");
+    assert_eq!(fs::read(&valid_path).unwrap(), valid_bytes);
+
+    // Output creation failure when destination is a directory.
+    let out_dir = dir.path().join("dir_dest");
+    fs::create_dir(&out_dir).unwrap();
+    assert!(gguf_to_safetensors(&valid_path, &out_dir).is_err());
+
+    // Valid conversion overwrites an existing destination file cleanly.
+    let summary = gguf_to_safetensors(&valid_path, &out_path).unwrap();
+    assert_eq!(summary.tensor_count, 3);
+    assert_eq!(summary.converted_count, 2);
+    assert_eq!(
+        summary.bytes_written,
+        fs::metadata(&out_path).unwrap().len()
+    );
+}
+
+#[test]
+fn cli_inspect_and_diff_accept_converted_safetensors() {
+    let dir = TempDir::new("crushml_gguf_cli_rt");
+    let original = mixed_round_trip_tensors();
+    let orig_st = dir.path().join("orig.safetensors");
+    write_safetensors(&orig_st, &original, None).unwrap();
+
+    for (quant, label, min_cosine) in [
+        (GgufQuantization::Q4_0, "q4_0", 0.99),
+        (GgufQuantization::Q4_1, "q4_1", 0.995),
+        (GgufQuantization::Q8_0, "q8_0", 0.9999),
+        (GgufQuantization::Q8_1, "q8_1", 0.9999),
+    ] {
+        let gguf_path = dir.path().join(format!("m_{label}.gguf"));
+        let restored_st = dir.path().join(format!("restored_{label}.safetensors"));
+        write_gguf(&gguf_path, &original, quant).unwrap();
+        gguf_to_safetensors(&gguf_path, &restored_st).unwrap();
+
+        let inspect = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .args(["inspect", "--json"])
+            .arg(&restored_st)
+            .output()
+            .expect("run crushml inspect");
+        assert_eq!(
+            inspect.status.code(),
+            Some(0),
+            "{label} inspect stderr: {}",
+            String::from_utf8_lossy(&inspect.stderr)
+        );
+        let inspect_json: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+        assert_eq!(
+            inspect_json["tensor_count"].as_u64(),
+            Some(original.len() as u64)
+        );
+
+        let diff = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .args(["diff", "--json"])
+            .arg(&orig_st)
+            .arg(&restored_st)
+            .output()
+            .expect("run crushml diff");
+        assert_eq!(
+            diff.status.code(),
+            Some(0),
+            "{label} diff stderr: {}",
+            String::from_utf8_lossy(&diff.stderr)
+        );
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&diff.stdout).unwrap();
+        assert_eq!(rows.len(), original.len());
+
+        let w2d_row = rows
+            .iter()
+            .find(|r| r["name"] == "attn.proj.weight")
+            .unwrap();
+        assert!(w2d_row["cosine_similarity"].as_f64().unwrap() > min_cosine);
+        assert!(w2d_row["sqnr_db"].as_f64().unwrap().is_finite());
+        assert!(w2d_row["rmse"].as_f64().unwrap().is_finite());
+
+        for exact_name in ["attn.bias", "norm.scale_f16", "embeddings.position_ids"] {
+            let row = rows.iter().find(|r| r["name"] == exact_name).unwrap();
+            assert_eq!(row["exact_match"], true, "{label} {exact_name}");
         }
     }
 }
