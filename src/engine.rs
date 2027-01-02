@@ -1443,11 +1443,10 @@ fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, Stri
     if config.int4_clip_search || config.int4_block_size != INT4_BLOCK_SIZE {
         return Err("INT4 options are not supported for .onnx input".into());
     }
-    if !config.keep_fp16.is_empty() {
-        return Err("--keep-fp16 is not supported for .onnx input".into());
-    }
+    let keep_fp16_patterns = normalize_keep_fp16(&config.keep_fp16);
     let model = onnx::read_model_file(path)?;
-    let initializers = onnx::read_initializers(&model)?;
+    let (initializers, fp16_kept_tensors) =
+        onnx::initializers_with_keep(&model, &keep_fp16_patterns)?;
 
     // Drift is measured over the weights a variant may rewrite. Everything else is
     // copied unchanged and would only dilute the numbers.
@@ -1478,18 +1477,20 @@ fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, Stri
     ] {
         let (artifact, bytes) = match precision {
             None => (baseline_path(path), None),
-            Some(precision) => match onnx::quantize_model(&model, precision) {
-                Ok(bytes) => {
-                    let artifact = run_dir.join(format!("model_{name}.onnx"));
-                    write_new_file(&artifact, &bytes)?;
-                    (artifact, Some(bytes))
+            Some(precision) => {
+                match onnx::quantize_with_keep(&model, precision, &keep_fp16_patterns) {
+                    Ok(bytes) => {
+                        let artifact = run_dir.join(format!("model_{name}.onnx"));
+                        write_new_file(&artifact, &bytes)?;
+                        (artifact, Some(bytes))
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: skipping {name}: {e}");
+                        notes.push(format!("Skipped `{name}`: {e}"));
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    eprintln!("Warning: skipping {name}: {e}");
-                    notes.push(format!("Skipped `{name}`: {e}"));
-                    continue;
-                }
-            },
+            }
         };
         let bytes = bytes.as_deref().unwrap_or(&model);
 
@@ -1570,8 +1571,8 @@ fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, Stri
             source_label: normalize_path(path).display().to_string(),
             backend: "rust-onnx",
             int4_block_size: None,
-            keep_fp16_patterns: Vec::new(),
-            fp16_kept_tensors: Vec::new(),
+            keep_fp16_patterns,
+            fp16_kept_tensors,
             total_params,
             infos,
             variants,

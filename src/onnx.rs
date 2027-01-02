@@ -721,6 +721,14 @@ pub fn read_model_file(path: &Path) -> Result<Vec<u8>, String> {
 /// Decode the initializers of all graphs, and the weights stored in `Constant` nodes.
 /// Other `Constant` nodes and sparse initializers are not listed.
 pub fn read_initializers(model: &[u8]) -> Result<Vec<Initializer>, String> {
+    Ok(initializers_with_keep(model, &[])?.0)
+}
+
+pub(crate) fn initializers_with_keep(
+    model: &[u8],
+    patterns: &[String],
+) -> Result<(Vec<Initializer>, Vec<String>), String> {
+    let mut kept = Vec::new();
     let model = parse_model(model)?;
     let mut out = Vec::new();
     for scope in read_scopes(&model.graph)? {
@@ -739,8 +747,12 @@ pub fn read_initializers(model: &[u8]) -> Result<Vec<Initializer>, String> {
             let quantizable = values
                 .as_deref()
                 .is_some_and(|v| is_quantizable(&t, v, &scope.inputs));
+            let name = format!("{}{}", scope.prefix, t.name);
+            if quantizable && crate::engine::is_kept_fp16(t.name, patterns) {
+                kept.push(name.clone());
+            }
             out.push(Initializer {
-                name: format!("{}{}", scope.prefix, t.name),
+                name,
                 data_type: t.data_type,
                 dims: t.dims,
                 values,
@@ -748,7 +760,7 @@ pub fn read_initializers(model: &[u8]) -> Result<Vec<Initializer>, String> {
             });
         }
     }
-    Ok(out)
+    Ok((out, kept))
 }
 
 /// A float tensor computed from stored tensors only.
@@ -1106,13 +1118,14 @@ struct Replacement {
     nodes: Vec<Vec<u8>>,
 }
 
-struct Rewriter {
+struct Rewriter<'a> {
+    patterns: &'a [String],
     precision: Precision,
     used: HashSet<String>,
     rewritten: usize,
 }
 
-impl Rewriter {
+impl Rewriter<'_> {
     /// Returns `None` if the tensor has to stay as it is.
     fn weight(
         &mut self,
@@ -1123,8 +1136,13 @@ impl Rewriter {
             FLOAT | FLOAT16 => t.floats()?,
             _ => Vec::new(),
         };
+        let precision = if crate::engine::is_kept_fp16(t.name, self.patterns) {
+            Precision::Fp16
+        } else {
+            self.precision
+        };
         let eligible = is_quantizable(t, &values, inputs)
-            && (self.precision != Precision::Fp16
+            && (precision != Precision::Fp16
                 || (t.data_type == FLOAT && values.iter().all(|v| v.abs() <= f16::MAX.to_f32())));
         if !eligible {
             return Ok(None);
@@ -1132,7 +1150,7 @@ impl Rewriter {
         self.rewritten += 1;
         let used = &mut self.used;
         let cast_name = fresh_name(used, t.name, "cast");
-        if self.precision == Precision::Fp16 {
+        if precision == Precision::Fp16 {
             let half = fresh_name(used, t.name, "fp16");
             let raw = quantize_fp16_bytes(&values);
             let tensor = tensor_proto(&half, FLOAT16, &t.dims, &raw);
@@ -1143,7 +1161,7 @@ impl Rewriter {
             }));
         }
 
-        let per_channel = self.precision == Precision::Int8Channel;
+        let per_channel = precision == Precision::Int8Channel;
         let q = quantize_int8_symmetric(&values, &t.dims, per_channel);
         let data = fresh_name(used, t.name, "quantized");
         let scale = fresh_name(used, t.name, "scale");
@@ -1298,6 +1316,14 @@ impl Rewriter {
 /// Fails if the model's IR version or opset is too old for the nodes to be added,
 /// or if no weight can be rewritten.
 pub fn quantize_model(model: &[u8], precision: Precision) -> Result<Vec<u8>, String> {
+    quantize_with_keep(model, precision, &[])
+}
+
+pub(crate) fn quantize_with_keep(
+    model: &[u8],
+    precision: Precision,
+    patterns: &[String],
+) -> Result<Vec<u8>, String> {
     let model = parse_model(model)?;
     // Before IR 4 every initializer had to be a graph input as well.
     if model.ir_version < 4 {
@@ -1323,6 +1349,7 @@ pub fn quantize_model(model: &[u8], precision: Precision) -> Result<Vec<u8>, Str
     let mut used = HashSet::new();
     add_used_names(&model.graph, 1, &mut used)?;
     let mut rewriter = Rewriter {
+        patterns,
         precision,
         used,
         rewritten: 0,
