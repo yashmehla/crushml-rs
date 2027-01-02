@@ -21,6 +21,7 @@ pub mod onnx;
 pub mod quantize;
 pub mod safetensors;
 pub mod server;
+pub mod sha256;
 
 pub mod gguf;
 pub mod gguf_quant;

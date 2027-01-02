@@ -158,6 +158,19 @@ two decimal places and RMSE to six, with `N/A` for unavailable values.
 
 The recommended variant still uses the existing cosine-drop budget.
 
+### Artifact digests
+
+`results.json` and `--json` include the SHA-256 digest of each variant that
+`crushml run` writes, as `sha256`. To check the files after copying or
+downloading them, run this in the run directory (needs `jq`):
+
+```bash
+jq -r '.variants[] | select(.sha256) | "\(.sha256)  \(.artifact | split("/") | last)"' results.json | sha256sum -c
+```
+
+`sha256` is `null` for the `fp32_baseline` of your own model, because the run
+uses that file without writing it. Older reports without the field still load.
+
 To gate a CI job on it, use `run --min-sqnr <DB>`. The run writes its files and
 output as usual, then exits with code 1 if the recommended variant's SQNR is
 below the limit. A value equal to the limit passes. Only a number can fail: an

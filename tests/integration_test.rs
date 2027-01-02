@@ -546,13 +546,42 @@ fn test_run_result_preserves_legacy_reports_and_scoped_pool() {
         let variant = variant.as_object_mut().unwrap();
         variant.remove("sqnr_db");
         variant.remove("rmse");
+        assert!(variant.remove("sha256").unwrap().is_string());
     }
     let parsed: CrushResult = serde_json::from_value(old_report).unwrap();
     assert_eq!(parsed.rayon_threads, None);
     assert!(parsed
         .variants
         .iter()
-        .all(|v| v.sqnr_db.is_none() && v.rmse.is_none()));
+        .all(|v| v.sqnr_db.is_none() && v.rmse.is_none() && v.sha256.is_none()));
+}
+
+#[test]
+fn results_json_records_the_digest_of_every_written_artifact() {
+    let dir = TempDir::new("crushml_digests");
+    let result = run_crush(&CrushConfig {
+        output_dir: dir.path().to_path_buf(),
+        demo: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let saved: CrushResult =
+        serde_json::from_slice(&fs::read(&result.results_path).unwrap()).unwrap();
+
+    let mut digests = std::collections::BTreeSet::new();
+    for variant in &saved.variants {
+        let mut hasher = crushml::sha256::Sha256::new();
+        hasher.update(&fs::read(&variant.artifact).unwrap());
+        let digest = hasher.finish_hex();
+        assert_eq!(
+            variant.sha256.as_ref(),
+            Some(&digest),
+            "{}",
+            variant.variant
+        );
+        digests.insert(digest);
+    }
+    assert_eq!(digests.len(), 5, "every variant has its own contents");
 }
 
 #[test]
@@ -1852,8 +1881,14 @@ fn test_non_demo_references_original_model_without_rewriting_fp32() {
     assert!((fp32.size_reduction_pct - 0.0).abs() < 1e-6);
     assert!((fp32.cosine_sim - 1.0).abs() < 1e-6);
     assert!(fp32.max_abs_diff.abs() < 1e-6);
+    assert_eq!(
+        fp32.sha256, None,
+        "the input file wasn't written by the run"
+    );
 
     for v in res.variants.iter().filter(|v| v.variant != "fp32_baseline") {
+        let digest = crushml::sha256::file_sha256_hex(Path::new(&v.artifact)).unwrap();
+        assert_eq!(v.sha256, Some(digest), "{}", v.variant);
         assert!(
             Path::new(&v.artifact).is_file(),
             "missing quantized artifact for {}",
