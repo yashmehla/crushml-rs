@@ -3166,7 +3166,7 @@ fn test_cli_inspect_json_text_and_errors() {
     let dir = TempDir::new("crushml_cli_inspect");
     let model = dir.path().join("model.safetensors");
     let tensors = [
-        TensorData::from_f32("big_f32", vec![4, 8], &vec![0.5; 32]), // 128 B
+        TensorData::from_f32("big_f32", vec![4, 8], &[0.5; 32]), // 128 B
         TensorData {
             name: "mid_bf16".into(),
             dtype: DType::BF16,
@@ -3185,14 +3185,14 @@ fn test_cli_inspect_json_text_and_errors() {
             shape: vec![16],
             raw: vec![0u8; 32], // 32 B
         },
-        TensorData::from_f32("f32_b", vec![7], &vec![1.0; 7]), // 28 B
-        TensorData::from_f32("f32_c", vec![6], &vec![1.0; 6]), // 24 B
-        TensorData::from_f32("f32_d", vec![5], &vec![1.0; 5]), // 20 B
-        TensorData::from_f32("f32_e", vec![4], &vec![1.0; 4]), // 16 B
-        TensorData::from_f32("f32_f", vec![3], &vec![1.0; 3]), // 12 B
-        TensorData::from_f32("f32_g", vec![2], &vec![1.0; 2]), // 8 B
-        TensorData::from_f32("tiny_scalar", vec![], &[1.0]),  // 4 B
-        TensorData::from_f32("empty_tensor", vec![0], &[]),   // 0 B
+        TensorData::from_f32("f32_b", vec![7], &[1.0; 7]), // 28 B
+        TensorData::from_f32("f32_c", vec![6], &[1.0; 6]), // 24 B
+        TensorData::from_f32("f32_d", vec![5], &[1.0; 5]), // 20 B
+        TensorData::from_f32("f32_e", vec![4], &[1.0; 4]), // 16 B
+        TensorData::from_f32("f32_f", vec![3], &[1.0; 3]), // 12 B
+        TensorData::from_f32("f32_g", vec![2], &[1.0; 2]), // 8 B
+        TensorData::from_f32("tiny_scalar", vec![], &[1.0]), // 4 B
+        TensorData::from_f32("empty_tensor", vec![0], &[]), // 0 B
     ];
     write_safetensors(&model, &tensors, None).unwrap();
 
@@ -3213,8 +3213,14 @@ fn test_cli_inspect_json_text_and_errors() {
     let summary: serde_json::Value =
         serde_json::from_slice(&json_out.stdout).expect("stdout must contain valid JSON");
     assert_eq!(summary["tensor_count"], 12);
-    assert_eq!(summary["total_params"], 32 + 24 + 5 + 16 + 7 + 6 + 5 + 4 + 3 + 2 + 1);
-    assert_eq!(summary["total_bytes"], 128 + 48 + 40 + 32 + 28 + 24 + 20 + 16 + 12 + 8 + 4);
+    assert_eq!(
+        summary["total_params"],
+        32 + 24 + 5 + 16 + 7 + 6 + 5 + 4 + 3 + 2 + 1
+    );
+    assert_eq!(
+        summary["total_bytes"],
+        128 + 48 + 40 + 32 + 28 + 24 + 20 + 16 + 12 + 8 + 4
+    );
 
     let dtypes = summary["dtype_totals"].as_array().unwrap();
     assert_eq!(dtypes.len(), 4);
@@ -3255,8 +3261,13 @@ fn test_cli_inspect_json_text_and_errors() {
     let stdout = String::from_utf8(text_out.stdout).unwrap();
     assert!(stdout.contains("Tensors: 12"));
     assert!(stdout.contains("By dtype:"));
-    for expected in ["F32", "BF16", "I64", "F16", "big_f32", "mid_bf16", "mid_i64"] {
-        assert!(stdout.contains(expected), "missing {expected} in:\n{stdout}");
+    for expected in [
+        "F32", "BF16", "I64", "F16", "big_f32", "mid_bf16", "mid_i64",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected} in:\n{stdout}"
+        );
     }
     assert!(!stdout.contains("tiny_scalar"));
     assert!(!stdout.contains("empty_tensor"));
