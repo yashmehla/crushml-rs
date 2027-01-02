@@ -1,7 +1,9 @@
 //! CLI entrypoint for `crushml`.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
@@ -65,9 +67,12 @@ enum Commands {
         /// Generate only one language (defaults to all three).
         #[arg(long, value_enum)]
         lang: Option<Language>,
-        /// Destination for new files. Existing files are never overwritten.
+        /// Destination directory. Existing files are kept unless --overwrite is set.
         #[arg(short, long, default_value = ".", value_name = "DIR")]
         output: PathBuf,
+        /// Replace existing snippet files for the selected languages.
+        #[arg(long)]
+        overwrite: bool,
     },
     /// Generate shell completion scripts.
     Completions {
@@ -545,6 +550,7 @@ fn bundle(
     variant: Option<&str>,
     lang: Option<Language>,
     output: &Path,
+    overwrite: bool,
 ) -> Result<(), String> {
     let file = std::fs::File::open(results_file)
         .map_err(|e| format!("{}: {e}", results_file.display()))?;
@@ -593,21 +599,75 @@ fn bundle(
             }
         };
         let path = output.join(filename);
-        if path.exists() {
-            return Err(format!(
-                "{} already exists, choose another output directory",
-                path.display()
-            ));
+        // Do not follow links, so that a dangling symlink also counts as existing.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) if !overwrite => {
+                return Err(format!(
+                    "{} already exists, choose another output directory or pass --overwrite",
+                    path.display()
+                ));
+            }
+            // Windows cannot rename over a read-only file, so reject it up front.
+            Ok(meta) if !meta.is_file() || meta.permissions().readonly() => {
+                return Err(format!(
+                    "{} is not a writable regular file, --overwrite will not replace it",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
         files.push((path, source));
     }
 
     std::fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    if overwrite {
+        return replace_files(&files);
+    }
     for (path, source) in files {
         crushml::engine::write_new_file(&path, source)?;
         println!("Wrote {}", path.display());
     }
     Ok(())
+}
+
+/// Write every file under a temporary name first, then rename each one over its
+/// target. A failed write leaves the old files as they were. The renames happen
+/// one at a time, so a failed rename can leave only some files replaced.
+fn replace_files(files: &[(PathBuf, String)]) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let fail = |path: &Path, e: std::io::Error| format!("Failed to write {}: {e}", path.display());
+    let mut temps = Vec::new();
+    let result = (|| {
+        for (index, (path, source)) in files.iter().enumerate() {
+            let temp =
+                path.with_file_name(format!(".bundle-{}-{stamp}-{index}.tmp", process::id()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|e| fail(path, e))?;
+            temps.push(temp);
+            file.write_all(source.as_bytes())
+                .map_err(|e| fail(path, e))?;
+        }
+        for (temp, (path, _)) in temps.iter().zip(files) {
+            std::fs::rename(temp, path).map_err(|e| fail(path, e))?;
+            println!("Wrote {}", path.display());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for temp in &temps {
+            // Temporary files that were already renamed are gone.
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+    result
 }
 
 fn main() {
@@ -618,8 +678,9 @@ fn main() {
             variant,
             lang,
             output,
+            overwrite,
         } => {
-            if let Err(e) = bundle(&results_file, variant.as_deref(), lang, &output) {
+            if let Err(e) = bundle(&results_file, variant.as_deref(), lang, &output, overwrite) {
                 eprintln!("Error: {e}");
                 process::exit(1);
             }

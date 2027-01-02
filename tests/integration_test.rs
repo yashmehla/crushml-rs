@@ -3066,6 +3066,176 @@ fn bundle_regenerates_snippets_from_a_saved_report() {
     }
 }
 
+fn bundle_cli(results: &Path, out: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("bundle")
+        .arg(results)
+        .arg("-o")
+        .arg(out)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// File names in `dir`, sorted. Catches partial output and leftover temporary files.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+const SNIPPETS: [&str; 3] = ["infer.py", "infer.rs", "infer.ts"];
+
+fn demo_results(dir: &Path) -> PathBuf {
+    run_crush(&CrushConfig {
+        demo: true,
+        output_dir: dir.to_owned(),
+        ..Default::default()
+    })
+    .unwrap()
+    .results_path
+    .into()
+}
+
+#[test]
+fn bundle_refuses_existing_targets_without_partial_output() {
+    let dir = TempDir::new("crushml_bundle_refuse");
+    let results = demo_results(dir.path());
+
+    for existing in SNIPPETS {
+        let out = dir.path().join(existing.replace('.', "_"));
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join(existing), "keep me").unwrap();
+
+        let output = bundle_cli(&results, &out, &[]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(existing), "{stderr}");
+        assert!(stderr.contains("--overwrite"), "{stderr}");
+        assert_eq!(fs::read_to_string(out.join(existing)).unwrap(), "keep me");
+        assert_eq!(file_names(&out), [existing]);
+    }
+}
+
+#[test]
+fn bundle_overwrite_replaces_only_the_selected_snippets() {
+    let dir = TempDir::new("crushml_bundle_overwrite");
+    let results = demo_results(dir.path());
+    let fresh = dir.path().join("fresh");
+    let stale = dir.path().join("stale");
+
+    // A missing output directory is created as usual.
+    let output = bundle_cli(&results, &fresh, &["--overwrite"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(file_names(&fresh), SNIPPETS);
+
+    // Longer than any snippet, so writing in place would leave a stale tail.
+    let old = "stale\n".repeat(10_000);
+    fs::create_dir(&stale).unwrap();
+    for name in SNIPPETS {
+        fs::write(stale.join(name), &old).unwrap();
+    }
+    fs::write(stale.join("notes.txt"), "unrelated").unwrap();
+    let all_names = ["infer.py", "infer.rs", "infer.ts", "notes.txt"];
+    let read = |dir: &Path, name: &str| fs::read_to_string(dir.join(name)).unwrap();
+
+    let output = bundle_cli(&results, &stale, &["--overwrite", "--lang", "py"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read(&stale, "infer.py"), read(&fresh, "infer.py"));
+    assert_eq!(read(&stale, "infer.rs"), old);
+    assert_eq!(read(&stale, "infer.ts"), old);
+    assert_eq!(read(&stale, "notes.txt"), "unrelated");
+    assert_eq!(file_names(&stale), all_names);
+
+    let output = bundle_cli(&results, &stale, &["--overwrite"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in SNIPPETS {
+        assert_eq!(read(&stale, name), read(&fresh, name));
+    }
+    assert_eq!(read(&stale, "notes.txt"), "unrelated");
+    assert_eq!(file_names(&stale), all_names);
+}
+
+#[test]
+fn bundle_overwrite_refuses_a_directory_target_before_writing() {
+    let dir = TempDir::new("crushml_bundle_dir_target");
+    let results = demo_results(dir.path());
+    let out = dir.path().join("snippets");
+    // `infer.ts` is the second target, after one that could be replaced.
+    fs::create_dir_all(out.join("infer.ts")).unwrap();
+    fs::write(out.join("infer.rs"), "keep me").unwrap();
+
+    let output = bundle_cli(&results, &out, &["--overwrite"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not a writable regular file"), "{stderr}");
+    assert_eq!(fs::read_to_string(out.join("infer.rs")).unwrap(), "keep me");
+    assert!(out.join("infer.ts").is_dir());
+    assert_eq!(file_names(&out), ["infer.rs", "infer.ts"]);
+}
+
+#[test]
+fn bundle_overwrite_refuses_a_read_only_target_before_writing() {
+    let dir = TempDir::new("crushml_bundle_read_only");
+    let results = demo_results(dir.path());
+    let out = dir.path().join("snippets");
+    fs::create_dir(&out).unwrap();
+    for name in SNIPPETS {
+        fs::write(out.join(name), "keep me").unwrap();
+    }
+    // `infer.ts` is the second target, after one that could be replaced.
+    let locked = out.join("infer.ts");
+    let writable = fs::metadata(&locked).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&locked, read_only).unwrap();
+
+    let output = bundle_cli(&results, &out, &["--overwrite"]);
+    fs::set_permissions(&locked, writable).unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("infer.ts"), "{stderr}");
+    for name in SNIPPETS {
+        assert_eq!(fs::read_to_string(out.join(name)).unwrap(), "keep me");
+    }
+    assert_eq!(file_names(&out), SNIPPETS);
+}
+
+#[cfg(unix)]
+#[test]
+fn bundle_refuses_a_symlink_target_before_writing() {
+    let dir = TempDir::new("crushml_bundle_symlink");
+    let results = demo_results(dir.path());
+    let out = dir.path().join("snippets");
+    let missing = dir.path().join("missing");
+    fs::create_dir(&out).unwrap();
+    // `infer.py` is the last target, and the link is dangling.
+    std::os::unix::fs::symlink(&missing, out.join("infer.py")).unwrap();
+
+    for args in [&[][..], &["--overwrite"][..]] {
+        let output = bundle_cli(&results, &out, args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("infer.py"));
+        assert_eq!(file_names(&out), ["infer.py"]);
+        assert!(!missing.exists());
+    }
+}
+
 fn quantize_cli(input: &Path, precision: &str, output: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_crushml"))
         .arg("quantize")

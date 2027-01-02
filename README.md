@@ -166,7 +166,7 @@ The recommended variant still uses the existing cosine-drop budget.
 | `crushml info [--json]` | Print the crate version, build target OS and architecture, and Rayon thread count. |
 | `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
-| `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR]` | Regenerate loaders for a saved run. |
+| `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR] [--overwrite]` | Regenerate loaders for a saved run. Existing files are replaced only with `--overwrite`. |
 | `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints tensor by tensor. |
 | `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
@@ -241,7 +241,10 @@ crushml bundle path/to/results.json --variant fp16 --lang py -o fp16-loader
 
 The first command uses the recommended variant and writes `infer.rs`, `infer.ts`
 and `infer.py`. Use `--lang rs`, `--lang ts` or `--lang py` for one language.
-The output defaults to the current directory. Existing files are never replaced.
+The output defaults to the current directory. By default, the command fails and
+writes nothing if a target file already exists. Pass `--overwrite` to replace the
+snippet files for the selected languages. Other files are left alone. A
+directory, symlink or read-only file at a target path is refused.
 
 Only the report is needed to generate the snippets. The command does not retrain,
 quantize or copy weights. Run the Rust or Python loader from the directory
