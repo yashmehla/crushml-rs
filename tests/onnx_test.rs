@@ -5,8 +5,8 @@ use std::process::{Command, Output};
 use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{run_crush, CrushConfig};
 use crushml::onnx::{
-    quantize_model, read_initializers, read_tensors, read_weights, Precision, FLOAT, FLOAT16, INT8,
-    MAX_GRAPH_DEPTH,
+    quantize_model, read_initializers, read_tensors, read_weights, validate_rewritten_graph,
+    Precision, FLOAT, FLOAT16, INT8, MAX_GRAPH_DEPTH,
 };
 use half::f16;
 
@@ -877,4 +877,124 @@ fn diff_rejects_mixed_formats_and_broken_models() {
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("Candidate: Tensor 'w' data does not match its shape"));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn quantization_rejects_duplicate_node_outputs() {
+    let nodes = [
+        node("Identity", &["x"], "y", &[]),
+        node("Neg", &["x"], "y", &[]),
+    ];
+    let weights = [tensor("w", FLOAT, &[2, 3], raw_f32(&W))];
+    let err = quantize_model(&model_with(17, &nodes, &weights, &[]), Precision::Fp16)
+        .expect_err("the rewrite returned two producers of 'y'");
+    assert!(err.contains("Duplicate") && err.contains("'y'"), "{err}");
+}
+
+#[test]
+fn validator_preserves_ordered_graph_interfaces_and_all_opset_imports() {
+    let wrapped = |inputs: &[&str], outputs: &[&str], imports: &[(&str, u64)]| {
+        let mut g: Vec<_> = inputs
+            .iter()
+            .flat_map(|n| bytes(11, &value_info(n)))
+            .collect();
+        g.extend(outputs.iter().flat_map(|n| bytes(12, &value_info(n))));
+        let mut m = bytes(7, &g);
+        for (domain, version) in imports {
+            m.extend(bytes(
+                8,
+                &[bytes(1, domain.as_bytes()), uint(2, *version)].concat(),
+            ));
+        }
+        m
+    };
+    let domains = [("", 17), ("custom", 3)];
+    let original = wrapped(&["a", "b"], &["a", "b"], &domains);
+    let check = |i: &[&str], o: &[&str], d: &[(&str, u64)]| {
+        validate_rewritten_graph(&original, &wrapped(i, o, d))
+    };
+    check(&["a", "b"], &["a", "b"], &[("custom", 3), ("", 17)]).unwrap();
+    assert!(check(&["b", "a"], &["a", "b"], &domains)
+        .unwrap_err()
+        .contains("inputs"));
+    assert!(check(&["a", "b"], &["b"], &domains)
+        .unwrap_err()
+        .contains("outputs"));
+    for d in [
+        vec![("", 17)],
+        vec![("", 17), ("custom", 4)],
+        vec![("", 17), ("other", 3)],
+    ] {
+        assert!(check(&["a", "b"], &["a", "b"], &d)
+            .unwrap_err()
+            .contains("opset imports"));
+    }
+}
+
+#[test]
+fn validator_catches_duplicate_definitions_and_dangling_conversion_inputs() {
+    let weight = tensor("w", FLOAT, &[2, 3], raw_f32(&W));
+    let original = model(17, std::slice::from_ref(&weight), &[]);
+    let check = |nodes: &[Vec<u8>], tensors: &[Vec<u8>]| {
+        validate_rewritten_graph(&original, &model_with(17, nodes, tensors, &[]))
+    };
+    let err = check(&[], &[weight.clone(), weight.clone()]).unwrap_err();
+    assert!(err.contains("Duplicate initializer 'w'"), "{err}");
+    let err = check(&[node("Identity", &["x"], "w", &[])], &[weight]).unwrap_err();
+    assert!(err.contains("Duplicate") && err.contains("'w'"), "{err}");
+    for (op, inputs) in [
+        ("Cast", vec!["gone"]),
+        ("DequantizeLinear", vec!["x", "gone"]),
+    ] {
+        let err = check(
+            &[
+                node(op, &inputs, "y", &[]),
+                node("Identity", &["x"], "gone", &[]),
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(op) && err.contains("undefined input 'gone'"),
+            "{err}"
+        );
+    }
+    let err = check(&[node("DequantizeLinear", &["x", ""], "y", &[])], &[]).unwrap_err();
+    assert!(err.contains("missing a required input"), "{err}");
+}
+
+#[test]
+fn validator_respects_subgraph_scopes_sparse_values_and_optional_names() {
+    let branch = |input: &str| graph(&[node("Cast", &[input], "b", &[("to", 1)])], &[], "b");
+    let identity = graph(&[node("Identity", &["x"], "b", &[])], &[], "b");
+    let nested = |left: &[u8], right: &[u8]| {
+        let optional_outputs = [
+            node("custom_op", &["x"], "tmp", &[]),
+            bytes(2, b""),
+            bytes(2, b""),
+        ]
+        .concat();
+        let mut g = graph(&[optional_outputs, if_node("y", left, right)], &[], "y");
+        g.extend(bytes(11, &value_info("x")));
+        g.extend(bytes(
+            15,
+            &bytes(1, &tensor("sparse", FLOAT, &[1], raw_f32(&[1.0]))),
+        ));
+        bytes(7, &g)
+    };
+    let original = nested(&identity, &identity);
+    validate_rewritten_graph(&original, &nested(&branch("tmp"), &branch("sparse"))).unwrap();
+    let left = graph(
+        &[
+            node("Identity", &["x"], "private", &[]),
+            node("Identity", &["private"], "b", &[]),
+        ],
+        &[],
+        "b",
+    );
+    let err = validate_rewritten_graph(&original, &nested(&left, &branch("private"))).unwrap_err();
+    assert!(err.contains("undefined input 'private'"), "{err}");
+    let err =
+        validate_rewritten_graph(&original, &nested(&graph(&[], &[], "x"), &identity)).unwrap_err();
+    assert!(err.contains("graph outputs"), "{err}");
 }
