@@ -971,3 +971,193 @@ fn cli_inspect_and_diff_accept_converted_safetensors() {
         }
     }
 }
+
+#[test]
+fn diff_compares_q4_0_against_q8_0_and_q4_1() {
+    let dir = TempDir::new("crushml_gguf_diff");
+    let original = mixed_round_trip_tensors();
+    let q4_0 = dir.path().join("model_q4_0.gguf");
+    let q4_1 = dir.path().join("model_q4_1.gguf");
+    let q8_0 = dir.path().join("model_q8_0.gguf");
+    write_gguf(&q4_0, &original, GgufQuantization::Q4_0).unwrap();
+    write_gguf(&q4_1, &original, GgufQuantization::Q4_1).unwrap();
+    write_gguf(&q8_0, &original, GgufQuantization::Q8_0).unwrap();
+
+    for (candidate, expected_dtype) in [(&q8_0, "Q8_0"), (&q4_1, "Q4_1")] {
+        let rows = crushml::diff::diff_checkpoints(&q4_0, candidate).unwrap();
+        assert_eq!(rows.len(), original.len(), "{expected_dtype}");
+
+        for weight_name in ["attn.proj.weight", "mlp.tensor3d.weight"] {
+            let row = rows.iter().find(|r| r.name == weight_name).unwrap();
+            assert_eq!(row.status, "matched");
+            assert_eq!(row.baseline_dtype, Some("Q4_0"));
+            assert_eq!(row.candidate_dtype, Some(expected_dtype));
+            assert_eq!(row.dtype_changed, Some(true));
+            assert!(row.size_delta_bytes > 0, "{expected_dtype} {weight_name}");
+            assert!(
+                row.cosine_similarity.unwrap() > 0.99,
+                "{expected_dtype} {weight_name} cosine {:?}",
+                row.cosine_similarity
+            );
+            assert!(row.max_abs_diff.unwrap().is_finite());
+            assert!(row.sqnr_db.unwrap().is_finite());
+            assert!(row.rmse.unwrap().is_finite());
+            assert_eq!(row.exact_match, Some(false));
+        }
+
+        for (plain_name, expected_plain_dtype) in [
+            ("attn.bias", "F32"),
+            ("norm.scale_f16", "F16"),
+            ("embeddings.position_ids", "I64"),
+            ("routing.indices", "I32"),
+        ] {
+            let row = rows.iter().find(|r| r.name == plain_name).unwrap();
+            assert_eq!(row.status, "matched");
+            assert_eq!(row.baseline_dtype, Some(expected_plain_dtype));
+            assert_eq!(row.candidate_dtype, Some(expected_plain_dtype));
+            assert_eq!(row.dtype_changed, Some(false));
+            assert_eq!(row.size_delta_bytes, 0);
+            assert_eq!(row.exact_match, Some(true));
+            assert!(row.is_identical());
+        }
+    }
+}
+
+#[test]
+fn diff_gguf_handles_missing_and_shape_mismatched_tensors() {
+    let dir = TempDir::new("crushml_gguf_diff_mismatch");
+    let baseline = dir.path().join("base.gguf");
+    let candidate = dir.path().join("cand.gguf");
+    let w = weights(64);
+    let base_bytes = Builder::new()
+        .tensor("only_base", &[32], Q4_0, quantize_q4_0(&w[..32]))
+        .tensor("shared_shape_diff", &[32, 2], Q4_0, quantize_q4_0(&w))
+        .build();
+    let cand_bytes = Builder::new()
+        .tensor("only_cand", &[32], Q8_0, quantize_q8_0(&w[..32]))
+        .tensor("shared_shape_diff", &[64, 1], Q8_0, quantize_q8_0(&w))
+        .build();
+    fs::write(&baseline, base_bytes).unwrap();
+    fs::write(&candidate, cand_bytes).unwrap();
+
+    let rows = crushml::diff::diff_checkpoints(&baseline, &candidate).unwrap();
+    assert_eq!(rows.len(), 3);
+
+    let only_base = rows.iter().find(|r| r.name == "only_base").unwrap();
+    assert_eq!(only_base.status, "missing_in_candidate");
+    assert_eq!(only_base.baseline_dtype, Some("Q4_0"));
+    assert_eq!(only_base.candidate_dtype, None);
+
+    let only_cand = rows.iter().find(|r| r.name == "only_cand").unwrap();
+    assert_eq!(only_cand.status, "missing_in_baseline");
+    assert_eq!(only_cand.baseline_dtype, None);
+    assert_eq!(only_cand.candidate_dtype, Some("Q8_0"));
+
+    let mismatch = rows.iter().find(|r| r.name == "shared_shape_diff").unwrap();
+    assert_eq!(mismatch.status, "matched");
+    assert_eq!(mismatch.reason, Some("shape mismatch"));
+    assert!(mismatch.cosine_similarity.is_none());
+}
+
+#[test]
+fn diff_rejects_mixed_gguf_and_safetensors_extensions() {
+    let dir = TempDir::new("crushml_gguf_diff_mixed");
+    let original = mixed_round_trip_tensors();
+    let gguf_lower = dir.path().join("model.gguf");
+    let gguf_upper = dir.path().join("MODEL.GGUF");
+    let st = dir.path().join("model.safetensors");
+    write_gguf(&gguf_lower, &original, GgufQuantization::Q4_0).unwrap();
+    write_gguf(&gguf_upper, &original, GgufQuantization::Q8_0).unwrap();
+    write_safetensors(&st, &original, None).unwrap();
+
+    for (a, b) in [(&gguf_lower, &st), (&st, &gguf_lower), (&gguf_upper, &st)] {
+        let err = crushml::diff::diff_checkpoints(a, b).unwrap_err();
+        assert!(
+            err.contains("mixed checkpoint formats")
+                && err.contains(".gguf")
+                && err.contains(".safetensors"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
+fn cli_diff_supports_gguf_json_only_changed_and_thresholds() {
+    let dir = TempDir::new("crushml_gguf_cli_diff");
+    let original = mixed_round_trip_tensors();
+    let q4_0 = dir.path().join("q4_0.gguf");
+    let q8_0 = dir.path().join("q8_0.gguf");
+    let st = dir.path().join("orig.safetensors");
+    write_gguf(&q4_0, &original, GgufQuantization::Q4_0).unwrap();
+    write_gguf(&q8_0, &original, GgufQuantization::Q8_0).unwrap();
+    write_safetensors(&st, &original, None).unwrap();
+
+    let only_changed = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["diff", "--json", "--only-changed"])
+        .arg(&q4_0)
+        .arg(&q8_0)
+        .output()
+        .expect("run crushml diff on gguf");
+    assert_eq!(
+        only_changed.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&only_changed.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&only_changed.stdout).unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r["baseline_dtype"] == "Q4_0"));
+    assert!(rows.iter().all(|r| r["candidate_dtype"] == "Q8_0"));
+    assert!(rows.iter().all(|r| r["name"] != "attn.bias"));
+
+    // Threshold checks run on every tensor including non-float/zero-norm rows, so use
+    // nonzero float tensors for the passing --min-cosine gate check.
+    let float_only: Vec<TensorData> = original
+        .iter()
+        .filter(|t| matches!(t.name.as_str(), "attn.proj.weight" | "mlp.tensor3d.weight"))
+        .cloned()
+        .collect();
+    let f_q4_0 = dir.path().join("float_q4_0.gguf");
+    let f_q8_0 = dir.path().join("float_q8_0.gguf");
+    write_gguf(&f_q4_0, &float_only, GgufQuantization::Q4_0).unwrap();
+    write_gguf(&f_q8_0, &float_only, GgufQuantization::Q8_0).unwrap();
+
+    let ok_threshold = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["diff", "--json", "--min-cosine", "0.95"])
+        .arg(&f_q4_0)
+        .arg(&f_q8_0)
+        .output()
+        .expect("run crushml diff with passing cosine threshold");
+    assert_eq!(
+        ok_threshold.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_threshold.stderr)
+    );
+
+    let failed_threshold = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["diff", "--min-cosine", "0.99999"])
+        .arg(&f_q4_0)
+        .arg(&f_q8_0)
+        .output()
+        .expect("run crushml diff with strict cosine threshold");
+    assert_ne!(failed_threshold.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&failed_threshold.stderr);
+    assert!(
+        stderr.contains("diff checks failed"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let mixed = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("diff")
+        .arg(&q4_0)
+        .arg(&st)
+        .output()
+        .expect("run crushml diff with mixed extensions");
+    assert_ne!(mixed.status.code(), Some(0));
+    let mixed_stderr = String::from_utf8_lossy(&mixed.stderr);
+    assert!(
+        mixed_stderr.contains("mixed checkpoint formats"),
+        "unexpected mixed stderr: {mixed_stderr}"
+    );
+}

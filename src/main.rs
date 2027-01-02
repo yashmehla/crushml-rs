@@ -227,7 +227,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Compare two .safetensors checkpoints or two .onnx models tensor by tensor.
+    /// Compare two .safetensors checkpoints, two .gguf files, or two .onnx models tensor by tensor.
     Diff {
         /// Original .safetensors checkpoint or .onnx model.
         baseline: PathBuf,

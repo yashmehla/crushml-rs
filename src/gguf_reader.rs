@@ -109,6 +109,18 @@ impl GgufType {
         })
     }
 
+    /// Human-readable type name matching GGUF / safetensors labels.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
+            Self::Q5_0 => "Q5_0",
+            Self::Q8_0 => "Q8_0",
+            Self::Q8_1 => "Q8_1",
+            Self::Plain(dtype) => dtype.as_str(),
+        }
+    }
+
     /// Values and bytes in the smallest unit of this type.
     pub(crate) fn block(&self) -> (usize, usize) {
         match self {
