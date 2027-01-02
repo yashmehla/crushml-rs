@@ -209,10 +209,22 @@ fn format_open_failure_notice(url: &str, err: &dyn std::fmt::Display) -> String 
 
 /// Serve the `crushml` local studio UI over HTTP.
 pub fn serve_dashboard(results_path: &Path, port: u16, open_browser: bool) -> Result<(), String> {
+    serve_dashboard_with_output(results_path, port, open_browser, false)
+}
+
+/// Serve the studio with optional suppression of its stdout banner.
+pub fn serve_dashboard_with_output(
+    results_path: &Path,
+    port: u16,
+    open_browser: bool,
+    quiet: bool,
+) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
     let url = format!("http://{addr}");
-    println!("crushml studio listening at {url} (Ctrl+C to stop)");
+    if !quiet {
+        println!("crushml studio listening at {url} (Ctrl+C to stop)");
+    }
     if open_browser {
         if let Err(err) = open::that(&url) {
             eprintln!("{}", format_open_failure_notice(&url, &err));

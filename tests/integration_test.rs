@@ -221,6 +221,39 @@ fn test_demo_sweep_generates_all_artifacts() {
 }
 
 #[test]
+fn quiet_run_suppresses_the_summary_but_keeps_json_and_errors() {
+    for flag in ["--quiet", "-q"] {
+        let dir = TempDir::new("quiet_run");
+        let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .args(["run", "--demo", flag, "--no-browser", "--output"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(output.stdout.is_empty());
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_some());
+    }
+
+    let dir = TempDir::new("quiet_json");
+    let json = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "-q", "--json", "--output"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let result: CrushResult = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(result.tensor_count > 0);
+
+    let error = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(!error.status.success());
+    assert!(error.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("Error:"));
+}
+
+#[test]
 fn test_cli_demo_json_stdout() {
     let dir = TempDir::new("crushml_cli_demo");
     let output = Command::new(env!("CARGO_BIN_EXE_crushml"))

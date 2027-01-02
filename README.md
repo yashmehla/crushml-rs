@@ -154,6 +154,8 @@ The recommended variant still uses the existing cosine-drop budget.
 | run | `--mmap` | Read the input `.safetensors` file or sharded checkpoint via memory mapping (`memmap2`). Cannot be combined with `--demo` or `--format gguf`. |
 | info, run | `--json` | Print machine-readable JSON to standard output. |
 | run | `--ui` | Launch the studio after compression. |
+| run | `-q`, `--quiet` | Hide the summary table and studio banner. Errors and requested JSON are preserved. |
+| run | `--no-browser` | With `--ui`, serve the studio without opening a browser. |
 | run, ui | `--port <PORT>` | Set the studio port (default `8586`). On `run`, use with `--ui`. |
 | ui | `--no-browser` | Start the server without opening a browser. |
 

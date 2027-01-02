@@ -16,7 +16,7 @@ use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
-use crushml::server::serve_dashboard;
+use crushml::server::{serve_dashboard, serve_dashboard_with_output};
 
 #[derive(Parser)]
 #[command(
@@ -111,6 +111,12 @@ enum Commands {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
+        /// Suppress human-readable output without hiding errors or requested JSON.
+        #[arg(short, long)]
+        quiet: bool,
+        /// Start --ui without opening a browser.
+        #[arg(long)]
+        no_browser: bool,
         /// Launch the local Pareto Frontier web studio after compression.
         #[arg(long)]
         ui: bool,
@@ -388,6 +394,8 @@ fn main() {
             threads,
             mmap,
             json,
+            quiet,
+            no_browser,
             ui,
             port,
         } => {
@@ -446,7 +454,7 @@ fn main() {
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                } else {
+                } else if !quiet {
                     println!("GGUF export: {} tensors", result.tensor_count);
                     for artifact in result.artifacts {
                         println!(
@@ -489,7 +497,7 @@ fn main() {
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
+            } else if !quiet {
                 println!(
                     "crushml ({}) — {} tensors, {} params",
                     res.backend,
@@ -532,9 +540,12 @@ fn main() {
                 );
             }
             if ui {
-                if let Err(e) =
-                    serve_dashboard(PathBuf::from(&res.results_path).as_path(), port, true)
-                {
+                if let Err(e) = serve_dashboard_with_output(
+                    PathBuf::from(&res.results_path).as_path(),
+                    port,
+                    !no_browser,
+                    quiet || json,
+                ) {
                     eprintln!("Server error: {e}");
                     process::exit(1);
                 }
