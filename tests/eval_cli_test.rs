@@ -414,6 +414,118 @@ mod eval_feature_tests {
     }
 
     #[test]
+    fn batched_embeddings_match_unbatched_in_input_order() {
+        let dir = temp_dir("batch-equivalence");
+        write_synthetic_bert_dir(&dir, false);
+        let model = BertEmbeddingModel::from_dir(&dir).unwrap();
+        let texts = [
+            "rust",
+            "bert recall search",
+            "fast edge tensor model",
+            "query vector",
+            "scale block",
+        ];
+
+        for pooling in [PoolingStrategy::Mean, PoolingStrategy::Cls] {
+            for variant in [EvalVariant::Fp32, EvalVariant::Int8Tensor] {
+                let config = EvalConfig {
+                    pooling,
+                    ..EvalConfig::default()
+                };
+                let expected = model.embed(&texts, variant, &config).unwrap();
+                for size in [1, 2, 10] {
+                    let batched = model
+                        .embed(
+                            &texts,
+                            variant,
+                            &EvalConfig {
+                                batch_size: Some(size),
+                                ..config.clone()
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(batched.embeddings.len(), texts.len());
+                    for (actual, expected) in batched.embeddings.iter().zip(&expected.embeddings) {
+                        assert_eq!(actual.len(), expected.len());
+                        for (a, b) in actual.iter().zip(expected) {
+                            assert!((a - b).abs() < 1e-5, "batch size {size}: {a} != {b}");
+                        }
+                    }
+                }
+            }
+        }
+
+        let invalid = EvalConfig {
+            batch_size: Some(0),
+            ..EvalConfig::default()
+        };
+        assert!(model.embed(&texts, EvalVariant::Fp32, &invalid).is_err());
+        assert!(model
+            .embed::<&str>(&[], EvalVariant::Fp32, &invalid)
+            .is_err());
+        let empty = model
+            .embed::<&str>(&[], EvalVariant::Fp32, &EvalConfig::default())
+            .unwrap();
+        assert!(empty.embeddings.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_size_cli_validates_and_evaluates_corpus_and_queries() {
+        let dir = temp_dir("batch-cli");
+        write_synthetic_bert_dir(&dir, false);
+        let corpus = dir.join("corpus.txt");
+        let queries = dir.join("queries.txt");
+        std::fs::write(
+            &corpus,
+            "rust quantize\nbert recall search\nfast edge tensor\n",
+        )
+        .unwrap();
+        std::fs::write(&queries, "rust\nbert recall\nfast edge\n").unwrap();
+        let run = |size: Option<&str>| {
+            let mut command = Command::new(crushml_bin());
+            command.args([
+                "eval",
+                dir.to_str().unwrap(),
+                "--corpus",
+                corpus.to_str().unwrap(),
+                "--queries",
+                queries.to_str().unwrap(),
+                "--variant",
+                "fp32_baseline",
+                "--json",
+            ]);
+            if let Some(size) = size {
+                command.args(["--batch-size", size]);
+            }
+            command.output().unwrap()
+        };
+        for size in ["0", "-1", "abc"] {
+            let output = run(Some(size));
+            assert!(!output.status.success(), "accepted invalid size {size}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--batch-size"));
+        }
+        let unbatched = run(None);
+        let batched = run(Some("2"));
+        for output in [&unbatched, &batched] {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let expected: RetrievalEvalReport = serde_json::from_slice(&unbatched.stdout).unwrap();
+        let actual: RetrievalEvalReport = serde_json::from_slice(&batched.stdout).unwrap();
+        assert_eq!(actual.corpus_size, expected.corpus_size);
+        assert_eq!(actual.query_count, expected.query_count);
+        assert_eq!(
+            actual.variants[0].recall_at_k,
+            expected.variants[0].recall_at_k
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn small_corpus_labels_recall_at_k_and_evaluates_all_quantized_variants() {
         let dir = temp_dir("small-corpus");
         write_synthetic_bert_dir(&dir, false);

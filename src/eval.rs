@@ -152,6 +152,8 @@ pub struct EvalConfig {
     pub normalize: bool,
     pub int4_block_size: usize,
     pub max_length: Option<usize>,
+    /// Maximum number of texts per forward pass. None processes all texts together.
+    pub batch_size: Option<usize>,
 }
 
 impl Default for EvalConfig {
@@ -161,6 +163,7 @@ impl Default for EvalConfig {
             normalize: true,
             int4_block_size: INT4_BLOCK_SIZE,
             max_length: None,
+            batch_size: None,
         }
     }
 }
@@ -288,6 +291,9 @@ impl BertEmbeddingModel {
         eval_cfg: &EvalConfig,
     ) -> Result<EmbeddingBatch, String> {
         validate_int4_block_size(eval_cfg.int4_block_size)?;
+        if eval_cfg.batch_size == Some(0) {
+            return Err("batch_size must be at least 1".to_string());
+        }
 
         if texts.is_empty() {
             return Ok(EmbeddingBatch {
@@ -309,27 +315,30 @@ impl BertEmbeddingModel {
             )
         })?;
 
-        let (input_ids, token_type_ids, attention_mask) =
-            self.encode_batch(texts, eval_cfg.max_length)?;
-
-        let hidden_states = model
-            .forward(&input_ids, &token_type_ids, Some(&attention_mask))
-            .map_err(|e| format!("BERT forward pass failed for {}: {e}", variant.as_str()))?;
-
-        let pooled = match eval_cfg.pooling {
-            PoolingStrategy::Mean => masked_mean_pool(&hidden_states, &attention_mask)?,
-            PoolingStrategy::Cls => cls_pool(&hidden_states)?,
-        };
-
-        let final_tensor = if eval_cfg.normalize {
-            l2_normalize_rows(&pooled)?
-        } else {
-            pooled
-        };
-
-        let embeddings = final_tensor
-            .to_vec2::<f32>()
-            .map_err(|e| format!("Failed to extract embedding vectors: {e}"))?;
+        // Reuse the loaded model across chunks. Each chunk is padded only to its
+        // own longest sequence, and extending in order preserves input indices.
+        let batch_size = eval_cfg.batch_size.unwrap_or(texts.len());
+        let mut embeddings = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(batch_size) {
+            let (input_ids, token_type_ids, attention_mask) =
+                self.encode_batch(chunk, eval_cfg.max_length)?;
+            let hidden_states = model
+                .forward(&input_ids, &token_type_ids, Some(&attention_mask))
+                .map_err(|e| format!("BERT forward pass failed for {}: {e}", variant.as_str()))?;
+            let pooled = match eval_cfg.pooling {
+                PoolingStrategy::Mean => masked_mean_pool(&hidden_states, &attention_mask)?,
+                PoolingStrategy::Cls => cls_pool(&hidden_states)?,
+            };
+            let final_tensor = if eval_cfg.normalize {
+                l2_normalize_rows(&pooled)?
+            } else {
+                pooled
+            };
+            let rows = final_tensor
+                .to_vec2::<f32>()
+                .map_err(|e| format!("Failed to extract embedding vectors: {e}"))?;
+            embeddings.extend(rows);
+        }
 
         Ok(EmbeddingBatch {
             evaluation_mode: EVALUATION_MODE.to_string(),

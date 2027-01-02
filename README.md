@@ -401,7 +401,7 @@ To evaluate BERT-style embedding models (such as `sentence-transformers/all-Mini
 
 ```bash
 cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT> \
-  [--variant <NAME>] [--min-recall <0.0..=1.0>] [--pooling mean|cls] [--json]
+  [--variant <NAME>] [--min-recall <0.0..=1.0>] [--pooling mean|cls] [--batch-size <N>] [--json]
 ```
 
 | Option | Default | Description |
@@ -412,6 +412,7 @@ cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <Q
 | `--variant <NAME>` | all quantized variants | Evaluate a single variant (`fp32_baseline`, `fp16`, `int8_tensor`, `int8_channel`, `int4_packed`) instead of all four quantized variants. |
 | `--min-recall <0.0..=1.0>` | none | Fail with exit code `1` if any evaluated variant falls below this `recall@k` threshold (`k = min(10, corpus.len())`). |
 | `--pooling <mean\|cls>` | `mean` | Token pooling strategy (masked mean pooling or CLS token pooling). |
+| `--batch-size <N>` | all texts | Maximum texts per forward pass, at least 1. Corpus and queries are batched separately in their original order. |
 | `--json` | off | Emit structured JSON including `evaluation_mode: "dequantized_f32_weights"`, per-variant `recall@k`, mean rank displacement, and the 5 most-changed queries. |
 
 Running `crushml eval` on a binary built without `--features eval` exits with code `1` and prints instructions to rebuild with `--features eval`.

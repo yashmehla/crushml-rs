@@ -232,6 +232,9 @@ enum Commands {
         /// Token pooling strategy: mean (default) or cls.
         #[arg(long, default_value = "mean")]
         pooling: String,
+        /// Maximum number of texts per embedding batch (default: all texts).
+        #[arg(long, value_parser = parse_batch_size, allow_hyphen_values = true)]
+        batch_size: Option<usize>,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -308,6 +311,14 @@ fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary) {
             );
         }
     }
+}
+
+fn parse_batch_size(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|size| *size > 0)
+        .ok_or_else(|| "batch size must be a positive integer".to_owned())
 }
 
 fn parse_min_cosine(value: &str) -> Result<f64, String> {
@@ -1100,12 +1111,13 @@ fn main() {
             variant,
             min_recall,
             pooling,
+            batch_size,
             json,
         } => {
             #[cfg(not(feature = "eval"))]
             {
                 let _ = (
-                    model_dir, corpus, queries, variant, min_recall, pooling, json,
+                    model_dir, corpus, queries, variant, min_recall, pooling, batch_size, json,
                 );
                 eprintln!(
                     "Error: `crushml eval` requires the optional `eval` feature. Rebuild with `cargo build --features eval` or run `cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT>`."
@@ -1159,6 +1171,7 @@ fn main() {
                 };
                 let config = EvalConfig {
                     pooling: pooling_strategy,
+                    batch_size,
                     ..EvalConfig::default()
                 };
                 let report = match evaluate_retrieval(
