@@ -8,6 +8,7 @@ use clap_complete::{generate, Shell};
 use crushml::codegen::{
     generate_python_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
 };
+use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::diff_checkpoints;
 use crushml::engine::{
     format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export, CrushConfig,
@@ -117,6 +118,20 @@ enum Commands {
         /// Port for --ui server.
         #[arg(long, default_value_t = 8586)]
         port: u16,
+    },
+    /// Unpack a quantized .safetensors checkpoint (F16, INT8, packed INT4) back to F32.
+    Dequant {
+        /// Path to the quantized input .safetensors file.
+        input: PathBuf,
+        /// Output path for the reconstructed F32 .safetensors file.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Block size used when unpacking packed INT4 tensors.
+        #[arg(long, default_value_t = DEFAULT_INT4_BLOCK_SIZE)]
+        block_size: usize,
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Compare two .safetensors checkpoints tensor by tensor.
     Diff {
@@ -538,6 +553,40 @@ fn main() {
                     eprintln!("Server error: {e}");
                     process::exit(1);
                 }
+            }
+        }
+        Commands::Dequant {
+            input,
+            output,
+            block_size,
+            json,
+        } => {
+            let summary = match dequantize_safetensors(&input, &output, block_size) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("Error: {error}");
+                    process::exit(1);
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                println!(
+                    "Dequantized {} -> {} ({} -> {} tensors, {} bytes)",
+                    summary.input_path,
+                    summary.output_path,
+                    summary.input_tensors,
+                    summary.output_tensors,
+                    summary.bytes_written
+                );
+                println!(
+                    "  F16: {} | INT8: {} | INT4 (block_size={}): {} | passthrough: {}",
+                    summary.dequantized_fp16,
+                    summary.dequantized_int8,
+                    summary.block_size,
+                    summary.dequantized_int4,
+                    summary.passthrough
+                );
             }
         }
         Commands::Diff {

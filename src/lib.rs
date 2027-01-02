@@ -11,6 +11,7 @@
 //! how closely the compressed values reproduce them.
 
 pub mod codegen;
+pub mod dequant;
 pub mod diff;
 pub mod engine;
 pub mod gguf_reader;
