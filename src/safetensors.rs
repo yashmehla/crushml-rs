@@ -321,6 +321,62 @@ fn parse_header_entries(
     })
 }
 
+// Keep the strict scan memory bounded even for very large tensors. This size
+// is a multiple of every supported floating-point element width.
+const HEALTH_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Classify native IEEE encodings without narrowing F64 to F32 or allocating
+/// decoded values. After removing the sign bit, infinity is the smallest
+/// non-finite bit pattern; all larger patterns are NaNs.
+fn count_ieee_non_finite(
+    bits: impl Iterator<Item = u64>,
+    magnitude_mask: u64,
+    infinity: u64,
+) -> (u64, u64) {
+    let mut nan = 0;
+    let mut inf = 0;
+    for bits in bits {
+        match (bits & magnitude_mask).cmp(&infinity) {
+            std::cmp::Ordering::Greater => nan += 1,
+            std::cmp::Ordering::Equal => inf += 1,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    (nan, inf)
+}
+
+fn count_non_finite(dtype: &DType, raw: &[u8]) -> (u64, u64) {
+    match dtype {
+        DType::F64 => count_ieee_non_finite(
+            raw.chunks_exact(8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap())),
+            0x7fff_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+        ),
+        DType::F32 => count_ieee_non_finite(
+            raw.chunks_exact(4)
+                .map(|bytes| u64::from(u32::from_le_bytes(bytes.try_into().unwrap()))),
+            0x7fff_ffff,
+            0x7f80_0000,
+        ),
+        DType::F16 | DType::BF16 => count_ieee_non_finite(
+            raw.chunks_exact(2)
+                .map(|bytes| u64::from(u16::from_le_bytes(bytes.try_into().unwrap()))),
+            0x7fff,
+            if *dtype == DType::F16 { 0x7c00 } else { 0x7f80 },
+        ),
+        DType::F8E4M3 => {
+            // E4M3FN has no infinities. Only S.1111.111 represents NaN.
+            (
+                raw.iter().filter(|&&byte| byte & 0x7f == 0x7f).count() as u64,
+                0,
+            )
+        }
+        DType::F8E5M2 => count_ieee_non_finite(raw.iter().map(|&byte| u64::from(byte)), 0x7f, 0x7c),
+        _ => (0, 0),
+    }
+}
+
 /// A `.safetensors` file whose header is parsed and whose tensors are read one at a time.
 ///
 /// By default, [`SafetensorsReader::open`] streams tensors from disk with standard file I/O.
@@ -462,6 +518,40 @@ impl SafetensorsReader {
             ReaderBackend::Mmap(mmap) => {
                 let raw = Self::mapped_slice(mmap, info, offset)?;
                 f(info, raw)
+            }
+        }
+    }
+
+    /// Scan a floating-point tensor in aligned chunks, reusing the caller's buffer.
+    fn scan_non_finite(&mut self, index: usize, buffer: &mut [u8]) -> Result<(u64, u64), String> {
+        let (info, offset) = Self::tensor_location(&self.tensors, &self.offsets, index)?;
+        match &mut self.backend {
+            ReaderBackend::File(file) => {
+                let fail = |e: std::io::Error| {
+                    format!(
+                        "Failed to read tensor '{}' in {}: {e}",
+                        info.name,
+                        self.path.display()
+                    )
+                };
+                file.seek(SeekFrom::Start(offset)).map_err(fail)?;
+                let mut remaining = info.byte_len;
+                let mut nan = 0;
+                let mut inf = 0;
+                while remaining > 0 {
+                    let len = remaining.min(buffer.len());
+                    let chunk = &mut buffer[..len];
+                    file.read_exact(chunk).map_err(fail)?;
+                    let (chunk_nan, chunk_inf) = count_non_finite(&info.dtype, chunk);
+                    nan += chunk_nan;
+                    inf += chunk_inf;
+                    remaining -= len;
+                }
+                Ok((nan, inf))
+            }
+            ReaderBackend::Mmap(mmap) => {
+                let raw = Self::mapped_slice(mmap, info, offset)?;
+                Ok(count_non_finite(&info.dtype, raw))
             }
         }
     }
@@ -680,6 +770,46 @@ impl CheckpointReader {
             .with_tensor_bytes(position, f)
     }
 
+    /// Check every floating-point payload and report empty tensors of any dtype.
+    /// Tensors are visited in name order, across all shards, independently of display limits.
+    pub fn scan_health(&mut self) -> Result<CheckpointHealth, String> {
+        let mut health = CheckpointHealth {
+            passed: true,
+            nan_count: 0,
+            inf_count: 0,
+            empty_tensor_count: 0,
+            offending_tensors: Vec::new(),
+        };
+        let mut buffer = vec![0; HEALTH_SCAN_CHUNK_BYTES];
+        for (index, info) in self.tensors.iter().enumerate() {
+            // The validated header guarantees byte_len == 0 iff the shape has zero elements.
+            // Scalars (shape []) have one element and are not empty.
+            let empty = info.byte_len == 0;
+            let (nan_count, inf_count) = if !empty
+                && (info.dtype.is_float() || matches!(info.dtype, DType::F8E4M3 | DType::F8E5M2))
+            {
+                let (shard, position) = self.locations[index];
+                self.shards[shard].scan_non_finite(position, &mut buffer)?
+            } else {
+                (0, 0)
+            };
+            if empty || nan_count != 0 || inf_count != 0 {
+                health.nan_count += nan_count;
+                health.inf_count += inf_count;
+                health.empty_tensor_count += usize::from(empty);
+                health.offending_tensors.push(TensorHealthIssue {
+                    name: info.name.clone(),
+                    dtype: info.dtype.as_str().to_owned(),
+                    nan_count,
+                    inf_count,
+                    empty,
+                });
+            }
+        }
+        health.passed = health.offending_tensors.is_empty();
+        Ok(health)
+    }
+
     /// Read the data of `tensors[index]`.
     pub fn read(&mut self, index: usize) -> Result<TensorData, String> {
         let &(shard, position) = self.locations.get(index).ok_or_else(|| {
@@ -891,6 +1021,49 @@ pub struct CheckpointSummary {
     pub top_tensors: Vec<InspectedTensor>,
 }
 
+/// Health problem detected in one tensor by a strict payload scan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensorHealthIssue {
+    pub name: String,
+    pub dtype: String,
+    pub nan_count: u64,
+    pub inf_count: u64,
+    pub empty: bool,
+}
+
+/// Health-check result across the entire checkpoint. Counts include both signs
+/// of infinity; empty tensors are detected for all dtypes (including integers).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointHealth {
+    pub passed: bool,
+    pub nan_count: u64,
+    pub inf_count: u64,
+    pub empty_tensor_count: usize,
+    pub offending_tensors: Vec<TensorHealthIssue>,
+}
+
+/// Strict inspection keeps the ordinary summary fields and adds a health result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrictCheckpointSummary {
+    #[serde(flatten)]
+    pub summary: CheckpointSummary,
+    pub health: CheckpointHealth,
+}
+
+/// Inspect the same headers as default inspect, then scan every floating-point
+/// payload in bounded chunks and find empty tensors. Unhealthy checkpoints are
+/// returned as reports, rather than errors, so callers can serialize them first.
+pub fn inspect_safetensors_strict_with_options(
+    path: &Path,
+    sort: InspectSort,
+    top: usize,
+) -> Result<StrictCheckpointSummary, String> {
+    let mut reader = CheckpointReader::open(path)?;
+    let summary = summarize_checkpoint(&reader, sort, top)?;
+    let health = reader.scan_health()?;
+    Ok(StrictCheckpointSummary { summary, health })
+}
+
 /// Inspect checkpoint metadata and tensor headers without reading weight payloads.
 pub fn inspect_safetensors(path: &Path) -> Result<CheckpointSummary, String> {
     inspect_safetensors_with_options(path, InspectSort::Size, DEFAULT_INSPECT_TOP_TENSORS)
@@ -906,6 +1079,14 @@ pub fn inspect_safetensors_with_options(
     top: usize,
 ) -> Result<CheckpointSummary, String> {
     let reader = CheckpointReader::open(path)?;
+    summarize_checkpoint(&reader, sort, top)
+}
+
+fn summarize_checkpoint(
+    reader: &CheckpointReader,
+    sort: InspectSort,
+    top: usize,
+) -> Result<CheckpointSummary, String> {
     let mut total_params = 0u64;
     let mut total_bytes = 0u64;
     let mut by_dtype: BTreeMap<&'static str, (usize, u64, u64)> = BTreeMap::new();
