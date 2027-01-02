@@ -366,6 +366,23 @@ problem, and [ROADMAP.md](ROADMAP.md) for what is planned next.
 To evaluate BERT-style embedding models (such as `sentence-transformers/all-MiniLM-L6-v2`) locally without Python or ONNX Runtime, enable the opt-in `eval` Cargo feature:
 
 ```bash
+cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT> \
+  [--variant <NAME>] [--min-recall <0.0..=1.0>] [--pooling mean|cls] [--json]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `<MODEL_DIR>` | — | Local BERT directory containing `config.json`, `tokenizer.json`, and `model.safetensors` (or sharded `model.safetensors.index.json`). |
+| `--corpus <CORPUS_TXT>` | — | UTF-8 text file with one corpus document per non-empty line. |
+| `--queries <QUERIES_TXT>` | — | UTF-8 text file with one query per non-empty line. |
+| `--variant <NAME>` | all quantized variants | Evaluate a single variant (`fp32_baseline`, `fp16`, `int8_tensor`, `int8_channel`, `int4_packed`) instead of all four quantized variants. |
+| `--min-recall <0.0..=1.0>` | none | Fail with exit code `1` if any evaluated variant falls below this `recall@k` threshold (`k = min(10, corpus.len())`). |
+| `--pooling <mean\|cls>` | `mean` | Token pooling strategy (masked mean pooling or CLS token pooling). |
+| `--json` | off | Emit structured JSON including `evaluation_mode: "dequantized_f32_weights"`, per-variant `recall@k`, mean rank displacement, and the 5 most-changed queries. |
+
+Running `crushml eval` on a binary built without `--features eval` exits with code `1` and prints instructions to rebuild with `--features eval`.
+
+```bash
 cargo clippy --all-targets --features eval -- -D warnings
 cargo test --features eval
 ```

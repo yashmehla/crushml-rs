@@ -566,6 +566,317 @@ fn non_float_tensor_to_candle(
     }
 }
 
+/// Default top-k cutoff for retrieval evaluation (`recall@10`).
+pub const DEFAULT_TOP_K: usize = 10;
+
+/// Maximum number of most-changed queries reported per variant.
+pub const WORST_QUERIES_LIMIT: usize = 5;
+
+/// A single ranked corpus document and its cosine similarity score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankedDoc {
+    pub corpus_index: usize,
+    pub score: f64,
+}
+
+/// Per-query retrieval comparison between FP32 baseline and a candidate variant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryChangeReport {
+    pub query_index: usize,
+    pub query: String,
+    pub recall_at_k: f64,
+    pub mean_rank_displacement: f64,
+    pub fp32_top_k: Vec<RankedDoc>,
+    pub variant_top_k: Vec<RankedDoc>,
+}
+
+/// Retrieval evaluation summary for a single [`EvalVariant`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariantRetrievalReport {
+    pub variant: EvalVariant,
+    pub recall_at_k: f64,
+    pub mean_rank_displacement: f64,
+    pub worst_queries: Vec<QueryChangeReport>,
+}
+
+/// End-to-end retrieval evaluation report emitted by `crushml eval`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetrievalEvalReport {
+    pub evaluation_mode: String,
+    pub model_dir: String,
+    pub corpus_size: usize,
+    pub query_count: usize,
+    pub k: usize,
+    pub metric_label: String,
+    pub pooling: PoolingStrategy,
+    pub baseline_variant: EvalVariant,
+    pub baseline_self_recall: f64,
+    pub variants: Vec<VariantRetrievalReport>,
+    pub min_recall: Option<f64>,
+    pub passed: bool,
+    pub failing_variants: Vec<EvalVariant>,
+}
+
+/// Read all non-empty trimmed lines from a UTF-8 text file.
+pub fn read_non_empty_lines(path: &Path, label: &str) -> Result<Vec<String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {label} file {}: {e}", path.display()))?;
+    let lines: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if lines.is_empty() {
+        return Err(format!(
+            "{label} file {} contains no non-empty lines",
+            path.display()
+        ));
+    }
+    Ok(lines)
+}
+
+/// Compute exact cosine similarity between two `f32` vectors in `f64` precision.
+pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
+    let score = dot / denom;
+    if score.is_finite() {
+        score
+    } else {
+        0.0
+    }
+}
+
+/// Rank all corpus documents for a single query embedding by cosine similarity descending,
+/// tie-broken deterministically by `corpus_index` ascending.
+pub fn rank_corpus_for_query(query: &[f32], corpus: &[Vec<f32>]) -> Vec<RankedDoc> {
+    let mut ranked: Vec<RankedDoc> = corpus
+        .iter()
+        .enumerate()
+        .map(|(corpus_index, doc)| RankedDoc {
+            corpus_index,
+            score: cosine_similarity_f32(query, doc),
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.corpus_index.cmp(&b.corpus_index))
+    });
+    ranked
+}
+
+/// Compare full corpus rankings of a candidate variant against FP32 baseline rankings
+/// and produce `recall@k`, mean rank displacement, and the worst-5 changed queries.
+pub fn evaluate_variant_retrieval(
+    variant: EvalVariant,
+    queries: &[String],
+    fp32_rankings: &[Vec<RankedDoc>],
+    variant_rankings: &[Vec<RankedDoc>],
+    k: usize,
+) -> VariantRetrievalReport {
+    let query_count = queries.len();
+    let mut query_reports = Vec::with_capacity(query_count);
+    let mut total_recall = 0.0_f64;
+    let mut total_displacement = 0.0_f64;
+
+    for (q_idx, query_text) in queries.iter().enumerate() {
+        let fp32_full = &fp32_rankings[q_idx];
+        let var_full = &variant_rankings[q_idx];
+        let fp32_top_k: Vec<RankedDoc> = fp32_full.iter().take(k).cloned().collect();
+        let var_top_k: Vec<RankedDoc> = var_full.iter().take(k).cloned().collect();
+
+        let mut var_top_set = std::collections::HashSet::with_capacity(k);
+        for doc in &var_top_k {
+            var_top_set.insert(doc.corpus_index);
+        }
+        let hits = fp32_top_k
+            .iter()
+            .filter(|doc| var_top_set.contains(&doc.corpus_index))
+            .count();
+        let query_recall = if k == 0 { 0.0 } else { hits as f64 / k as f64 };
+
+        let mut var_rank_by_doc = vec![var_full.len(); var_full.len()];
+        for (rank, doc) in var_full.iter().enumerate() {
+            if doc.corpus_index < var_rank_by_doc.len() {
+                var_rank_by_doc[doc.corpus_index] = rank;
+            }
+        }
+        let disp_sum: f64 = fp32_top_k
+            .iter()
+            .enumerate()
+            .map(|(fp32_rank, doc)| {
+                let var_rank = var_rank_by_doc
+                    .get(doc.corpus_index)
+                    .copied()
+                    .unwrap_or(var_full.len());
+                (fp32_rank as isize - var_rank as isize).unsigned_abs() as f64
+            })
+            .sum();
+        let mean_rank_displacement = if k == 0 { 0.0 } else { disp_sum / k as f64 };
+
+        total_recall += query_recall;
+        total_displacement += mean_rank_displacement;
+
+        query_reports.push(QueryChangeReport {
+            query_index: q_idx,
+            query: query_text.clone(),
+            recall_at_k: query_recall,
+            mean_rank_displacement,
+            fp32_top_k,
+            variant_top_k: var_top_k,
+        });
+    }
+
+    query_reports.sort_by(|a, b| {
+        a.recall_at_k
+            .total_cmp(&b.recall_at_k)
+            .then_with(|| {
+                b.mean_rank_displacement
+                    .total_cmp(&a.mean_rank_displacement)
+            })
+            .then_with(|| a.query_index.cmp(&b.query_index))
+    });
+    query_reports.truncate(WORST_QUERIES_LIMIT);
+
+    let recall_at_k = if query_count == 0 {
+        0.0
+    } else {
+        total_recall / query_count as f64
+    };
+    let mean_rank_displacement = if query_count == 0 {
+        0.0
+    } else {
+        total_displacement / query_count as f64
+    };
+
+    VariantRetrievalReport {
+        variant,
+        recall_at_k,
+        mean_rank_displacement,
+        worst_queries: query_reports,
+    }
+}
+
+/// Run end-to-end retrieval evaluation for `model_dir` over `corpus` and `queries`.
+///
+/// Always computes the FP32 baseline first, then evaluates either `selected_variant`
+/// or all quantized variants (`fp16`, `int8_tensor`, `int8_channel`, `int4_packed`)
+/// using in-memory dequantized weights (`evaluation_mode: "dequantized_f32_weights"`).
+pub fn evaluate_retrieval(
+    model_dir: &Path,
+    corpus: &[String],
+    queries: &[String],
+    selected_variant: Option<EvalVariant>,
+    config: &EvalConfig,
+    min_recall: Option<f64>,
+) -> Result<RetrievalEvalReport, String> {
+    if corpus.is_empty() {
+        return Err("Corpus must contain at least one non-empty line".to_string());
+    }
+    if queries.is_empty() {
+        return Err("Queries must contain at least one non-empty line".to_string());
+    }
+    if let Some(threshold) = min_recall {
+        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+            return Err(format!(
+                "--min-recall must be finite and between 0.0 and 1.0, got {threshold}"
+            ));
+        }
+    }
+
+    let model = BertEmbeddingModel::from_dir(model_dir)?;
+    let k = DEFAULT_TOP_K.min(corpus.len());
+    let metric_label = format!("recall@{k}");
+
+    let fp32_corpus = model.embed(corpus, EvalVariant::Fp32, config)?;
+    let fp32_queries = model.embed(queries, EvalVariant::Fp32, config)?;
+    let fp32_rankings: Vec<Vec<RankedDoc>> = fp32_queries
+        .embeddings
+        .iter()
+        .map(|q| rank_corpus_for_query(q, &fp32_corpus.embeddings))
+        .collect();
+
+    let baseline_self_recall = evaluate_variant_retrieval(
+        EvalVariant::Fp32,
+        queries,
+        &fp32_rankings,
+        &fp32_rankings,
+        k,
+    )
+    .recall_at_k;
+
+    let target_variants: Vec<EvalVariant> = match selected_variant {
+        Some(v) => vec![v],
+        None => EvalVariant::QUANTIZED.to_vec(),
+    };
+
+    let mut variant_reports = Vec::with_capacity(target_variants.len());
+    for variant in target_variants {
+        let variant_rankings = if variant == EvalVariant::Fp32 {
+            fp32_rankings.clone()
+        } else {
+            let var_corpus = model.embed(corpus, variant, config)?;
+            let var_queries = model.embed(queries, variant, config)?;
+            var_queries
+                .embeddings
+                .iter()
+                .map(|q| rank_corpus_for_query(q, &var_corpus.embeddings))
+                .collect()
+        };
+
+        variant_reports.push(evaluate_variant_retrieval(
+            variant,
+            queries,
+            &fp32_rankings,
+            &variant_rankings,
+            k,
+        ));
+    }
+
+    let mut failing_variants = Vec::new();
+    if let Some(threshold) = min_recall {
+        for report in &variant_reports {
+            if report.recall_at_k < threshold {
+                failing_variants.push(report.variant);
+            }
+        }
+    }
+    let passed = failing_variants.is_empty();
+
+    Ok(RetrievalEvalReport {
+        evaluation_mode: EVALUATION_MODE.to_string(),
+        model_dir: model_dir.display().to_string(),
+        corpus_size: corpus.len(),
+        query_count: queries.len(),
+        k,
+        metric_label,
+        pooling: config.pooling,
+        baseline_variant: EvalVariant::Fp32,
+        baseline_self_recall,
+        variants: variant_reports,
+        min_recall,
+        passed,
+        failing_variants,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

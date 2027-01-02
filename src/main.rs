@@ -176,6 +176,29 @@ enum Commands {
         #[arg(long)]
         no_browser: bool,
     },
+    /// Evaluate quantized BERT retrieval recall@k against the FP32 baseline (requires --features eval).
+    Eval {
+        /// Path to a BERT model directory (config.json, tokenizer.json, model.safetensors).
+        model_dir: PathBuf,
+        /// Path to a UTF-8 text file with one corpus document per non-empty line.
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Path to a UTF-8 text file with one query per non-empty line.
+        #[arg(long)]
+        queries: PathBuf,
+        /// Evaluate only one variant (fp32_baseline, fp16, int8_tensor, int8_channel, int4_packed).
+        #[arg(long)]
+        variant: Option<String>,
+        /// Minimum acceptable recall@k in 0.0..=1.0; exits with code 1 if any evaluated variant falls below it.
+        #[arg(long, allow_hyphen_values = true)]
+        min_recall: Option<f64>,
+        /// Token pooling strategy: mean (default) or cls.
+        #[arg(long, default_value = "mean")]
+        pooling: String,
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn validate_max_drop(max_drop: f64) -> Result<(), String> {
@@ -183,6 +206,82 @@ fn validate_max_drop(max_drop: f64) -> Result<(), String> {
         Ok(())
     } else {
         Err("--max-drop must be between 0.0 and 1.0".to_string())
+    }
+}
+
+#[cfg(any(feature = "eval", test))]
+fn validate_min_recall(min_recall: f64) -> Result<(), String> {
+    if min_recall.is_finite() && (0.0..=1.0).contains(&min_recall) {
+        Ok(())
+    } else {
+        Err(format!(
+            "--min-recall must be finite and between 0.0 and 1.0, got {min_recall}"
+        ))
+    }
+}
+
+#[cfg(feature = "eval")]
+fn format_ranked_docs(docs: &[crushml::eval::RankedDoc]) -> String {
+    docs.iter()
+        .map(|d| format!("#{}({:.4})", d.corpus_index, d.score))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(feature = "eval")]
+fn print_eval_text(report: &crushml::eval::RetrievalEvalReport) {
+    println!(
+        "crushml eval — model: {} | corpus: {} | queries: {} | metric: {} | pooling: {} | evaluation_mode: {}",
+        report.model_dir,
+        report.corpus_size,
+        report.query_count,
+        report.metric_label,
+        report.pooling,
+        report.evaluation_mode
+    );
+    println!(
+        "FP32 baseline ({}): self-{} = {:.4}",
+        report.baseline_variant, report.metric_label, report.baseline_self_recall
+    );
+    println!(
+        "{:<14} {:>12} {:>24}",
+        "Variant", report.metric_label, "Mean Rank Displacement"
+    );
+    println!("{}", "-".repeat(54));
+    for v in &report.variants {
+        println!(
+            "{:<14} {:>12.4} {:>24.4}",
+            v.variant, v.recall_at_k, v.mean_rank_displacement
+        );
+    }
+    for v in &report.variants {
+        println!();
+        println!(
+            "Worst {} changed queries for {} (lowest {}, tie-broken by largest mean rank displacement):",
+            v.worst_queries.len(),
+            v.variant,
+            report.metric_label
+        );
+        for q in &v.worst_queries {
+            println!(
+                "  [q{}] {}={:.4} mean_rank_disp={:.4} | {:?}",
+                q.query_index,
+                report.metric_label,
+                q.recall_at_k,
+                q.mean_rank_displacement,
+                q.query
+            );
+            println!(
+                "    fp32    top-{}: {}",
+                report.k,
+                format_ranked_docs(&q.fp32_top_k)
+            );
+            println!(
+                "    variant top-{}: {}",
+                report.k,
+                format_ranked_docs(&q.variant_top_k)
+            );
+        }
     }
 }
 
@@ -751,12 +850,120 @@ fn main() {
                 process::exit(1);
             }
         }
+        Commands::Eval {
+            model_dir,
+            corpus,
+            queries,
+            variant,
+            min_recall,
+            pooling,
+            json,
+        } => {
+            #[cfg(not(feature = "eval"))]
+            {
+                let _ = (
+                    model_dir, corpus, queries, variant, min_recall, pooling, json,
+                );
+                eprintln!(
+                    "Error: `crushml eval` requires the optional `eval` feature. Rebuild with `cargo build --features eval` or run `cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT>`."
+                );
+                process::exit(1);
+            }
+            #[cfg(feature = "eval")]
+            {
+                use crushml::eval::{
+                    evaluate_retrieval, read_non_empty_lines, EvalConfig, EvalVariant,
+                    PoolingStrategy,
+                };
+                use std::str::FromStr;
+
+                if let Some(threshold) = min_recall {
+                    if let Err(e) = validate_min_recall(threshold) {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                }
+                let pooling_strategy = match PoolingStrategy::from_str(&pooling) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                };
+                let selected_variant = match variant {
+                    Some(v) => match EvalVariant::from_str(&v) {
+                        Ok(parsed) => Some(parsed),
+                        Err(e) => {
+                            eprintln!("Error: {e}");
+                            process::exit(1);
+                        }
+                    },
+                    None => None,
+                };
+                let corpus_lines = match read_non_empty_lines(&corpus, "Corpus") {
+                    Ok(lines) => lines,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                };
+                let query_lines = match read_non_empty_lines(&queries, "Queries") {
+                    Ok(lines) => lines,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                };
+                let config = EvalConfig {
+                    pooling: pooling_strategy,
+                    ..EvalConfig::default()
+                };
+                let report = match evaluate_retrieval(
+                    &model_dir,
+                    &corpus_lines,
+                    &query_lines,
+                    selected_variant,
+                    &config,
+                    min_recall,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                };
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).expect("serialize eval report")
+                    );
+                } else {
+                    print_eval_text(&report);
+                }
+
+                if !report.passed {
+                    let failing: Vec<String> = report
+                        .failing_variants
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    eprintln!(
+                        "Error: {} below --min-recall {:.4} for variant(s): {}",
+                        report.metric_label,
+                        report.min_recall.unwrap_or(0.0),
+                        failing.join(", ")
+                    );
+                    process::exit(1);
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_max_drop;
+    use super::{validate_max_drop, validate_min_recall};
 
     #[test]
     fn max_drop_accepts_values_in_range() {
@@ -770,5 +977,21 @@ mod tests {
         assert!(validate_max_drop(-0.1).is_err());
         assert!(validate_max_drop(1.1).is_err());
         assert!(validate_max_drop(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn min_recall_accepts_values_in_range() {
+        assert!(validate_min_recall(0.0).is_ok());
+        assert!(validate_min_recall(0.85).is_ok());
+        assert!(validate_min_recall(1.0).is_ok());
+    }
+
+    #[test]
+    fn min_recall_rejects_values_outside_range_and_non_finite() {
+        assert!(validate_min_recall(-0.01).is_err());
+        assert!(validate_min_recall(1.01).is_err());
+        assert!(validate_min_recall(f64::NAN).is_err());
+        assert!(validate_min_recall(f64::INFINITY).is_err());
+        assert!(validate_min_recall(f64::NEG_INFINITY).is_err());
     }
 }
