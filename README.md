@@ -158,6 +158,16 @@ two decimal places and RMSE to six, with `N/A` for unavailable values.
 
 The recommended variant still uses the existing cosine-drop budget.
 
+To gate a CI job on it, use `run --min-sqnr <DB>`. The run writes its files and
+output as usual, then exits with code 1 if the recommended variant's SQNR is
+below the limit. A value equal to the limit passes. Only a number can fail: an
+N/A SQNR passes, for example when `fp32_baseline` is recommended because it is
+an exact copy.
+
+```bash
+crushml run model.safetensors --min-sqnr 30
+```
+
 ---
 
 ## CLI reference
@@ -178,9 +188,10 @@ The recommended variant still uses the existing cosine-drop budget.
 | Root | `-V`, `--version` | Print the version. |
 | Root and subcommands | `-h`, `--help` | Print help for the current command. |
 | run | `-o`, `--output <DIR>` | Write artifacts and reports here (default `.crushml`). |
-| run | `--format <FORMAT>` | Set the output artifact format: `safetensors` (default) or `gguf`. `gguf` does not support `--ui`, `--max-drop`, `--threads`, `--mmap`, or `--block-size`. |
+| run | `--format <FORMAT>` | Set the output artifact format: `safetensors` (default) or `gguf`. `gguf` does not support `--ui`, `--max-drop`, `--threads`, `--mmap`, `--block-size`, or `--min-sqnr`. |
 | run | `--gguf-types <TYPES>` | Select GGUF encodings in output order. Requires `--format gguf`. Defaults to `q4_0,q8_0`. |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
+| run | `--min-sqnr <DB>` | Exit with code 1 if the recommended variant's SQNR is below this many dB (any finite number). N/A passes. Cannot be combined with `--ui` or `--format gguf`. |
 | diff | `--only-changed` | Hide exact matches with the same dtype and size in text or JSON. All rows still participate in threshold checks. |
 | diff | `--min-cosine <F64>` | Fail the comparison if a comparable tensor has cosine similarity below this limit. |
 | diff | `--max-abs <F64>` | Fail the comparison if a comparable tensor has a greater maximum absolute difference. |

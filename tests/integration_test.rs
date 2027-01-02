@@ -393,6 +393,82 @@ fn test_cli_demo_json_stdout() {
     );
 }
 
+fn run_demo(output_dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--output"])
+        .arg(output_dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_cli_run_min_sqnr_sets_exit_code() {
+    let dir = TempDir::new("min_sqnr");
+    let first = run_demo(dir.path(), &["--json"]);
+    assert_eq!(first.status.code(), Some(0));
+    let result: CrushResult = serde_json::from_slice(&first.stdout).unwrap();
+    let sqnr = result
+        .variants
+        .iter()
+        .find(|v| v.variant == result.recommended_variant)
+        .and_then(|v| v.sqnr_db)
+        .expect("the demo recommends a variant with a finite SQNR");
+
+    for limit in [sqnr - 1.0, -20.0] {
+        let pass = run_demo(dir.path(), &["--min-sqnr", &limit.to_string()]);
+        assert_eq!(pass.status.code(), Some(0), "{limit}");
+        assert!(pass.stderr.is_empty(), "{limit}");
+    }
+
+    let limit = (sqnr + 1.0).to_string();
+    let fail = run_demo(dir.path(), &["--min-sqnr", &limit]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fail.stdout).contains("Recommended:"));
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    for part in [&result.recommended_variant, &sqnr.to_string(), &limit] {
+        assert!(stderr.contains(part.as_str()), "{stderr}");
+    }
+
+    // --json still puts the whole report on stdout, and the files are written.
+    let fail = run_demo(dir.path(), &["--json", "--min-sqnr", &limit]);
+    assert_eq!(fail.status.code(), Some(1));
+    let report: CrushResult = serde_json::from_slice(&fail.stdout).unwrap();
+    assert!(Path::new(&report.results_path).is_file());
+    assert!(Path::new(&report.report_path).is_file());
+    assert!(Path::new(&report.best_artifact_path).is_file());
+
+    // --quiet hides the table but not the failure.
+    let fail = run_demo(dir.path(), &["--quiet", "--min-sqnr", &limit]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(fail.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("--min-sqnr"));
+}
+
+#[test]
+fn test_cli_run_min_sqnr_rejects_bad_values_and_modes() {
+    let dir = TempDir::new("min_sqnr_invalid");
+    let output_dir = dir.path().join("out");
+    let cases: [&[&str]; 6] = [
+        &["--min-sqnr", "NaN"],
+        &["--min-sqnr", "inf"],
+        &["--min-sqnr", "-inf"],
+        &["--min-sqnr", "oops"],
+        &["--min-sqnr", "30", "--ui", "--no-browser"],
+        &["--min-sqnr", "30", "--format", "gguf"],
+    ];
+    for args in cases {
+        let output = run_demo(&output_dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--min-sqnr"),
+            "{args:?}"
+        );
+        assert!(!output_dir.exists(), "{args:?}");
+    }
+}
+
 #[test]
 fn test_cli_run_threads_json() {
     for (flag, count) in [("--threads", "1"), ("-j", "3")] {

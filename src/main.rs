@@ -108,6 +108,9 @@ enum Commands {
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
         #[arg(long, default_value_t = 0.015)]
         max_drop: f64,
+        /// Exit with code 1 if the recommended variant's SQNR is below this many dB. N/A SQNR (such as an exact copy) passes. Not for GGUF or --ui.
+        #[arg(long, value_name = "DB", allow_hyphen_values = true, value_parser = parse_min_sqnr, conflicts_with = "ui")]
+        min_sqnr: Option<f64>,
         /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
         #[arg(long)]
         int4_clip_search: bool,
@@ -343,6 +346,25 @@ fn parse_max_abs(value: &str) -> Result<f64, String> {
         .ok()
         .filter(|value| value.is_finite() && *value >= 0.0)
         .ok_or_else(|| "must be a finite, non-negative number".to_owned())
+}
+
+fn parse_min_sqnr(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| "must be a finite number of dB".to_owned())
+}
+
+/// Gate for `run --min-sqnr`. Only a finite SQNR below the limit fails, so an
+/// equal value passes and so does N/A (for example an exact copy).
+fn check_min_sqnr(variant: &str, sqnr_db: Option<f64>, limit: f64) -> Result<(), String> {
+    match sqnr_db {
+        Some(value) if value.is_finite() && value < limit => Err(format!(
+            "SQNR of recommended variant {variant} is {value} dB, below --min-sqnr {limit} dB"
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn diff_check_violations(
@@ -761,6 +783,7 @@ fn main() {
             format,
             gguf_types,
             max_drop,
+            min_sqnr,
             int4_clip_search,
             block_size,
             demo,
@@ -813,6 +836,11 @@ fn main() {
 
                 if max_drop != 0.015 {
                     eprintln!("Error: --max-drop is only supported for the safetensors sweep");
+                    process::exit(2);
+                }
+
+                if min_sqnr.is_some() {
+                    eprintln!("Error: --min-sqnr is only supported for the safetensors sweep");
                     process::exit(2);
                 }
 
@@ -956,6 +984,18 @@ fn main() {
                     res.compression_ratio,
                     res.best_artifact_path
                 );
+            }
+            // Checked last, so a failing run still writes its files and output.
+            if let Some(limit) = min_sqnr {
+                let sqnr_db = res
+                    .variants
+                    .iter()
+                    .find(|v| v.variant == res.recommended_variant)
+                    .and_then(|v| v.sqnr_db);
+                if let Err(e) = check_min_sqnr(&res.recommended_variant, sqnr_db, limit) {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
             }
             if ui {
                 if let Err(e) = serve_dashboard_with_output(
@@ -1315,7 +1355,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_max_drop, validate_min_recall};
+    use super::{check_min_sqnr, parse_min_sqnr, validate_max_drop, validate_min_recall};
+
+    #[test]
+    fn min_sqnr_accepts_any_finite_number() {
+        assert_eq!(parse_min_sqnr("30"), Ok(30.0));
+        assert_eq!(parse_min_sqnr("-12.5"), Ok(-12.5));
+        assert_eq!(parse_min_sqnr("0"), Ok(0.0));
+    }
+
+    #[test]
+    fn min_sqnr_rejects_non_finite_and_non_numbers() {
+        for value in ["NaN", "inf", "-inf", "infinity", "1e999", "", "30dB"] {
+            assert!(parse_min_sqnr(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn min_sqnr_fails_only_a_finite_value_below_the_limit() {
+        assert!(check_min_sqnr("int8", Some(30.0), 29.0).is_ok());
+        assert!(check_min_sqnr("int8", Some(30.0), 30.0).is_ok());
+        assert!(check_min_sqnr("fp32_baseline", None, 1000.0).is_ok());
+        assert!(check_min_sqnr("int8", Some(f64::NEG_INFINITY), 0.0).is_ok());
+        assert!(check_min_sqnr("int8", Some(-5.0), -10.0).is_ok());
+        let error = check_min_sqnr("int8", Some(-5.0), -1.0).unwrap_err();
+        assert!(error.contains("int8") && error.contains("-5 dB") && error.contains("-1 dB"));
+    }
 
     #[test]
     fn max_drop_accepts_values_in_range() {
