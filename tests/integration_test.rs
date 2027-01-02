@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crushml::dequant::dequantize_safetensors;
 use crushml::engine::{
-    allocate_mixed_precision_budget, quantize_checkpoint, run_crush, run_crush_mmap,
-    AllocPrecision, CrushConfig, CrushResult, MixedPrecisionPlan, TensorBudgetProfile,
-    INT4_BLOCK_SIZE, INT4_SHAPES_METADATA_KEY, KEEP_FP16_METADATA_KEY,
+    allocate_mixed_precision_budget, estimate_sweep_footprint, quantize_checkpoint, run_crush,
+    run_crush_mmap, AllocPrecision, CrushConfig, CrushResult, MixedPrecisionPlan,
+    TensorBudgetProfile, INT4_BLOCK_SIZE, INT4_SHAPES_METADATA_KEY, KEEP_FP16_METADATA_KEY,
 };
 use crushml::quantize::{
     active_simd_backend, cosine_similarity, dequantize_f8_e4m3, dequantize_f8_e5m2,
@@ -3715,6 +3715,191 @@ fn test_safetensors_rejects_overlapping_offsets_and_allows_adjacent_empty() {
     let mmap = unsafe { SafetensorsReader::open_mmap(&valid) }.unwrap();
     assert_eq!(stream.tensors.len(), 3);
     assert_eq!(mmap.tensors.len(), 3);
+}
+
+fn footprint_fixture() -> Vec<TensorData> {
+    let tensor = |name: &str, dtype, raw: Vec<u8>, shape| TensorData {
+        name: name.into(),
+        dtype,
+        shape,
+        raw,
+    };
+    vec![
+        TensorData::from_f32("a_odd", vec![3, 11], &[0.5; 33]),
+        TensorData::from_f32("b_empty_matrix", vec![2, 0], &[]),
+        TensorData::from_f32("c_zero_rows", vec![0, 3], &[]),
+        TensorData::from_f32("d_scalar", vec![], &[1.0]),
+        tensor(
+            "e_f64",
+            DType::F64,
+            [0.5_f64; 5].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            vec![5],
+        ),
+        tensor("f_half", DType::F16, vec![0; 134], vec![67]),
+        tensor("g_bfloat", DType::BF16, vec![0; 4], vec![2]),
+        // A passthrough name ending in .scale is not a generated quantization scale.
+        tensor("h_passthrough.scale", DType::I32, vec![0; 8], vec![2]),
+        tensor("i_fp8", DType::F8E4M3, vec![0x7e, 0x01, 0x00], vec![3]),
+        tensor("j_fp8", DType::F8E5M2, vec![0x7b, 0x00], vec![2]),
+    ]
+}
+
+#[test]
+fn test_estimate_sweep_footprint_matches_single_and_sharded_artifacts() {
+    let dir = TempDir::new("crushml_estimate");
+    let model = dir.path().join("model.safetensors");
+    let tensors = footprint_fixture();
+    let mut metadata = std::collections::BTreeMap::new();
+    metadata.insert("fixture".into(), r#"header "padding" test"#.into());
+    write_safetensors(&model, &tensors, Some(metadata)).unwrap();
+    let checkpoint = write_sharded(
+        dir.path(),
+        &[
+            (SHARD_1, tensors[..5].to_vec()),
+            (SHARD_2, tensors[5..].to_vec()),
+        ],
+    );
+    for (label, input, block_size) in [("single", model, 8), ("sharded", checkpoint.clone(), 32)] {
+        let estimated = estimate_sweep_footprint(&input, block_size).unwrap();
+        if label == "sharded" {
+            assert_eq!(
+                estimated,
+                estimate_sweep_footprint(
+                    &checkpoint.join("model.safetensors.index.json"),
+                    block_size
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(estimated.input_payload_bytes, 327);
+        assert_eq!(estimated.largest_input_tensor_bytes, 134);
+        // 67 F16 values expand to a single 268-byte decoded F32 buffer.
+        assert_eq!(estimated.largest_streaming_buffer_bytes, 268);
+        assert_eq!(estimated.int4_block_size, block_size);
+        assert_eq!(estimated.variants.len(), 4);
+        // Hand-computed from 108 float elements (7 tensors) and 13 passthrough bytes.
+        // INT8 row scales: 3 + 2 + 1 + 1 + 1 + 1 + 1 = 10.
+        // INT4 packed data: 17 + 0 + 0 + 1 + 3 + 34 + 1 = 56.
+        let int4_scales = if block_size == 8 { 68 } else { 32 };
+        let expected = [
+            ("fp16", 229, 0),
+            ("int8_tensor", 121, 28),
+            ("int8_channel", 121, 40),
+            ("int4_packed", 69, int4_scales),
+        ];
+        let result = run_crush(&CrushConfig {
+            model_path: Some(input),
+            output_dir: dir.path().join(label),
+            int4_block_size: block_size,
+            ..Default::default()
+        })
+        .unwrap();
+        let saved: CrushResult =
+            serde_json::from_slice(&fs::read(&result.results_path).unwrap()).unwrap();
+        let mut actual_total = 0;
+        for (plan, (name, payload, scales)) in estimated.variants.iter().zip(expected) {
+            assert_eq!(plan.variant, name);
+            assert_eq!(plan.payload_bytes, payload);
+            assert_eq!(plan.scale_bytes, scales);
+            assert_eq!(
+                plan.estimated_size_bytes,
+                payload + scales + plan.header_bytes
+            );
+            let variant = saved.variants.iter().find(|v| v.variant == name).unwrap();
+            let artifact = Path::new(&variant.artifact);
+            let bytes = fs::read(artifact).unwrap();
+            let header_size = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            assert_eq!(plan.header_bytes, header_size);
+            assert_eq!(plan.estimated_size_bytes, bytes.len() as u64);
+            let actual_payload: u64 = read_safetensors(artifact)
+                .unwrap()
+                .iter()
+                .map(|t| t.raw.len() as u64)
+                .sum();
+            assert_eq!(actual_payload, payload + scales);
+            // results.json reports sizes rounded to 0.01 KiB (<= 0.005 KiB error).
+            assert!(
+                (variant.size_kb - plan.estimated_size_bytes as f64 / 1024.0).abs() <= 0.005001
+            );
+            actual_total += bytes.len() as u64;
+        }
+        assert_eq!(estimated.estimated_total_output_bytes, actual_total);
+    }
+}
+
+#[test]
+fn test_cli_inspect_estimate_json_text_and_validation() {
+    let dir = TempDir::new("crushml_cli_estimate");
+    let model = dir.path().join("model.safetensors");
+    write_safetensors(&model, &footprint_fixture(), None).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .arg("inspect")
+            .arg(&model)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let plain = run(&["--json", "--top", "0"]);
+    assert!(plain.status.success());
+    let plain: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain.get("estimate").is_none());
+    let out = run(&["--estimate", "--json", "--block-size", "8", "--top", "0"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let e = report.as_object_mut().unwrap().remove("estimate").unwrap();
+    assert_eq!(report, plain);
+    assert_eq!(
+        e,
+        serde_json::to_value(estimate_sweep_footprint(&model, 8).unwrap()).unwrap()
+    );
+    let text = run(&["--estimate"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for label in [
+        "Default sweep footprint",
+        "INT4 block size 32",
+        "fp16",
+        "int8_tensor",
+        "int8_channel",
+        "int4_packed",
+        "not peak process memory",
+    ] {
+        assert!(text.contains(label), "missing {label}");
+    }
+    // The fixture has empty tensors, so --strict still reports failure, but
+    // --estimate remains header-only and neither estimate nor strict changes default.
+    let strict = run(&["--strict", "--json"]);
+    assert_eq!(strict.status.code(), Some(1));
+    let strict: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+    assert_eq!(strict["health"]["empty_tensor_count"], 2);
+    assert!(strict.get("estimate").is_none());
+    assert_eq!(run(&["--strict", "--estimate"]).status.code(), Some(2));
+    assert_eq!(run(&["--block-size", "8"]).status.code(), Some(2));
+    let invalid = run(&["--estimate", "--block-size", "12"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("power of two"));
+    assert!(estimate_sweep_footprint(&model, 0).is_err());
+}
+
+#[test]
+fn test_estimate_sweep_footprint_rejects_scale_size_overflow() {
+    let dir = TempDir::new("crushml_estimate_overflow");
+    let model = dir.path().join("model.safetensors");
+    // Header declares a legal zero-element matrix but its per-channel scale
+    // count cannot be multiplied by four without overflowing usize.
+    write_safetensors(
+        &model,
+        &[TensorData::from_f32("empty", vec![usize::MAX / 2, 0], &[])],
+        None,
+    )
+    .unwrap();
+    let error = estimate_sweep_footprint(&model, 32).unwrap_err();
+    assert!(error.contains("Output size overflow"), "{error}");
 }
 
 #[test]

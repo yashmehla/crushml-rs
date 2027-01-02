@@ -22,7 +22,8 @@ use crate::quantize::{
     quantize_int8_symmetric, rmse_from_energy, sqnr_from_energies,
 };
 use crate::safetensors::{
-    decode_f32, CheckpointReader, DType, SafetensorsWriter, TensorData, TensorInfo,
+    decode_f32, encode_safetensors_header, CheckpointReader, DType, SafetensorsWriter, TensorData,
+    TensorInfo,
 };
 use crate::sha256::file_sha256_hex;
 
@@ -286,33 +287,38 @@ fn declare_outputs(
     t: &TensorInfo,
     int4_block_size: usize,
     keep_fp16: bool,
-) -> Vec<TensorInfo> {
+) -> Result<Vec<TensorInfo>, String> {
     let n = t.byte_len / element_size(&t.dtype);
     let data = |dtype: DType, bytes: usize| TensorInfo::new(&t.name, dtype, t.shape.clone(), bytes);
+    let bytes_for = |count: usize, width: usize| {
+        count
+            .checked_mul(width)
+            .ok_or_else(|| format!("Output size overflow for tensor '{}'", t.name))
+    };
     if keep_fp16 && matches!(variant, INT8_TENSOR | INT8_CHANNEL | INT4) {
-        return vec![data(DType::F16, n * 2)];
+        return Ok(vec![data(DType::F16, bytes_for(n, 2)?)]);
     }
-    let scale = |count: usize| {
-        TensorInfo::new(
+    let scale = |count: usize| -> Result<TensorInfo, String> {
+        Ok(TensorInfo::new(
             format!("{}.scale", t.name),
             DType::F32,
             vec![count],
-            count * 4,
-        )
+            bytes_for(count, 4)?,
+        ))
     };
-    match variant {
-        FP32 => vec![data(DType::F32, n * 4)],
-        FP16 => vec![data(DType::F16, n * 2)],
-        INT8_TENSOR => vec![data(DType::I8, n), scale(1)],
-        INT8_CHANNEL => vec![data(DType::I8, n), scale(int8_scale_count(&t.shape, true))],
+    Ok(match variant {
+        FP32 => vec![data(DType::F32, bytes_for(n, 4)?)],
+        FP16 => vec![data(DType::F16, bytes_for(n, 2)?)],
+        INT8_TENSOR => vec![data(DType::I8, n), scale(1)?],
+        INT8_CHANNEL => vec![data(DType::I8, n), scale(int8_scale_count(&t.shape, true))?],
         _ => {
             let packed = n.div_ceil(2);
             vec![
                 TensorInfo::new(&t.name, DType::U8, vec![packed], packed),
-                scale(n.div_ceil(int4_block_size)),
+                scale(n.div_ceil(int4_block_size))?,
             ]
         }
-    }
+    })
 }
 
 /// The tensor list and metadata of a variant's output file.
@@ -327,21 +333,19 @@ fn variant_header(
     skip_1d: bool,
     keep_fp16_patterns: &[String],
 ) -> Result<(Vec<TensorInfo>, BTreeMap<String, String>), String> {
-    let mut declared: Vec<TensorInfo> = floats
-        .iter()
-        .flat_map(|&i| {
-            if skip_1d && variant >= INT8_TENSOR && infos[i].shape.len() <= 1 {
-                vec![infos[i].clone()]
-            } else {
-                declare_outputs(
-                    variant,
-                    &infos[i],
-                    int4_block_size,
-                    is_kept_fp16(&infos[i].name, keep_fp16_patterns),
-                )
-            }
-        })
-        .collect();
+    let mut declared = Vec::new();
+    for &i in floats {
+        if skip_1d && variant >= INT8_TENSOR && infos[i].shape.len() <= 1 {
+            declared.push(infos[i].clone());
+        } else {
+            declared.extend(declare_outputs(
+                variant,
+                &infos[i],
+                int4_block_size,
+                is_kept_fp16(&infos[i].name, keep_fp16_patterns),
+            )?);
+        }
+    }
     declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
     metadata.insert(
         "crushml_variant".to_string(),
@@ -373,6 +377,121 @@ fn variant_header(
         );
     }
     Ok((declared, metadata))
+}
+
+/// Exact default-sweep output sizes computed from tensor headers alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepVariantFootprint {
+    pub variant: String,
+    /// Weight and passthrough bytes, excluding generated scale tensors.
+    pub payload_bytes: u64,
+    /// Bytes occupied by generated F32 scales.
+    pub scale_bytes: u64,
+    /// 8-byte header length prefix plus the serialized, padded output header.
+    pub header_bytes: u64,
+    /// Payload + scales + header, for the written variant file.
+    pub estimated_size_bytes: u64,
+}
+
+/// Header-only footprint of the four files written by a default safetensors sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepFootprint {
+    pub int4_block_size: usize,
+    pub input_payload_bytes: u64,
+    pub largest_input_tensor_bytes: u64,
+    /// Largest single tensor-data buffer (raw input, decoded/reconstructed F32,
+    /// or declared output tensor including scales). Not peak process memory.
+    pub largest_streaming_buffer_bytes: u64,
+    pub estimated_total_output_bytes: u64,
+    pub variants: Vec<SweepVariantFootprint>,
+}
+
+/// Estimate a default safetensors sweep without reading or decoding weight payloads.
+/// Only the checkpoint headers and shard index are read. Output declarations and
+/// padded header encoding are shared with the actual writer. Assumes no `skip_1d`
+/// or `keep_fp16` overrides; nonquantized dtypes (including FP8) pass through.
+/// The existing input baseline, auxiliary reports and runtime scratch/activations
+/// are excluded from the new-file total and per-buffer estimate.
+pub fn estimate_sweep_footprint(
+    model_path: &Path,
+    int4_block_size: usize,
+) -> Result<SweepFootprint, String> {
+    validate_int4_block_size(int4_block_size)?;
+    let reader = CheckpointReader::open(model_path)?;
+    let infos = &reader.tensors;
+    if infos.is_empty() {
+        return Err("Input file contains 0 tensors.".into());
+    }
+    let (floats, passthrough): (Vec<usize>, Vec<usize>) =
+        (0..infos.len()).partition(|&i| infos[i].dtype.is_float());
+    if floats.is_empty() {
+        return Err("Input file contains no floating-point weight tensors.".into());
+    }
+    let add = |a: u64, b: u64| {
+        a.checked_add(b)
+            .ok_or_else(|| "Footprint byte count overflow".to_string())
+    };
+    let mut input_payload_bytes = 0;
+    let mut largest_input_tensor_bytes = 0;
+    for t in infos {
+        let bytes =
+            u64::try_from(t.byte_len).map_err(|_| "Footprint byte count overflow".to_string())?;
+        input_payload_bytes = add(input_payload_bytes, bytes)?;
+        largest_input_tensor_bytes = largest_input_tensor_bytes.max(bytes);
+    }
+    let mut largest_streaming_buffer_bytes = largest_input_tensor_bytes;
+    for &i in &floats {
+        let t = &infos[i];
+        let decoded = (t.byte_len / element_size(&t.dtype))
+            .checked_mul(4)
+            .ok_or_else(|| format!("Decoded tensor size overflow for '{}'", t.name))?;
+        largest_streaming_buffer_bytes = largest_streaming_buffer_bytes.max(decoded as u64);
+    }
+    let mut variants = Vec::with_capacity(4);
+    let mut estimated_total_output_bytes = 0;
+    for (variant, &(name, _, _)) in VARIANTS.iter().enumerate().skip(FP16) {
+        let (declared, metadata) = variant_header(
+            variant,
+            infos,
+            &floats,
+            &passthrough,
+            reader.metadata.clone(),
+            int4_block_size,
+            false,
+            &[],
+        )?;
+        // In the default INT8/INT4 declarations each float has its data tensor
+        // followed by a scale tensor. Passthrough tensors follow the float pairs.
+        // Classify by declaration position, never by a name ending in `.scale`.
+        let mut scale_bytes = 0;
+        for (i, t) in declared.iter().enumerate() {
+            let bytes = u64::try_from(t.byte_len)
+                .map_err(|_| "Footprint byte count overflow".to_string())?;
+            largest_streaming_buffer_bytes = largest_streaming_buffer_bytes.max(bytes);
+            if variant != FP16 && i / 2 < floats.len() && i % 2 == 1 {
+                scale_bytes = add(scale_bytes, bytes)?;
+            }
+        }
+        let (header, total_payload) = encode_safetensors_header(&declared, Some(metadata))?;
+        let header_bytes = add(8, header.len() as u64)?;
+        let estimated_size_bytes = add(header_bytes, total_payload)?;
+        estimated_total_output_bytes = add(estimated_total_output_bytes, estimated_size_bytes)?;
+        variants.push(SweepVariantFootprint {
+            variant: name.to_string(),
+            payload_bytes: total_payload - scale_bytes,
+            scale_bytes,
+            header_bytes,
+            estimated_size_bytes,
+        });
+    }
+    Ok(SweepFootprint {
+        int4_block_size,
+        input_payload_bytes,
+        largest_input_tensor_bytes,
+        largest_streaming_buffer_bytes,
+        estimated_total_output_bytes,
+        variants,
+    })
 }
 
 /// Running totals for one variant, filled tensor by tensor.

@@ -849,6 +849,47 @@ pub fn read_safetensors_with_metadata(path: &Path) -> Result<SafetensorsFile, St
     })
 }
 
+/// Encode exactly the same padded header used by the writer, with checked offsets.
+/// Returns header bytes (excluding the 8-byte prefix) and total payload bytes.
+pub(crate) fn encode_safetensors_header(
+    tensors: &[TensorInfo],
+    metadata: Option<BTreeMap<String, String>>,
+) -> Result<(Vec<u8>, u64), String> {
+    let mut header_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    if let Some(meta) = metadata {
+        header_map.insert(
+            "__metadata__".to_string(),
+            serde_json::to_value(meta).map_err(|e| e.to_string())?,
+        );
+    }
+
+    let mut end = 0u64;
+    for t in tensors {
+        let start = end;
+        let bytes = u64::try_from(t.byte_len)
+            .map_err(|_| format!("Byte length overflow for tensor '{}'", t.name))?;
+        end = end
+            .checked_add(bytes)
+            .ok_or_else(|| "Output payload byte count overflow".to_string())?;
+        let entry = TensorHeaderEntry {
+            dtype: t.dtype.as_str().to_string(),
+            shape: t.shape.clone(),
+            data_offsets: [start, end],
+        };
+        header_map.insert(
+            t.name.clone(),
+            serde_json::to_value(entry).map_err(|e| e.to_string())?,
+        );
+    }
+
+    let mut header_bytes = serde_json::to_vec(&header_map).map_err(|e| e.to_string())?;
+    // Align header end to 8 bytes per safetensors spec
+    let pad = (8 - (header_bytes.len() % 8)) % 8;
+    header_bytes.extend(std::iter::repeat(b' ').take(pad));
+
+    Ok((header_bytes, end))
+}
+
 /// Writes a `.safetensors` file one tensor at a time.
 ///
 /// The header goes first, so every tensor is declared up front; the data then
@@ -894,44 +935,22 @@ impl SafetensorsWriter {
         tensors: &[TensorInfo],
         metadata: Option<BTreeMap<String, String>>,
     ) -> Result<Self, String> {
-        let mut header_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-        if let Some(meta) = metadata {
-            header_map.insert(
-                "__metadata__".to_string(),
-                serde_json::to_value(meta).map_err(|e| e.to_string())?,
-            );
-        }
-
-        let mut end = 0;
-        for t in tensors {
-            let start = end;
-            end += t.byte_len;
-            let entry = TensorHeaderEntry {
-                dtype: t.dtype.as_str().to_string(),
-                shape: t.shape.clone(),
-                data_offsets: [start as u64, end as u64],
-            };
-            header_map.insert(
-                t.name.clone(),
-                serde_json::to_value(entry).map_err(|e| e.to_string())?,
-            );
-        }
-
-        let mut header_bytes = serde_json::to_vec(&header_map).map_err(|e| e.to_string())?;
-        // Align header end to 8 bytes per safetensors spec
-        let pad = (8 - (header_bytes.len() % 8)) % 8;
-        header_bytes.extend(std::iter::repeat(b' ').take(pad));
-
+        let (header_bytes, payload_bytes) = encode_safetensors_header(tensors, metadata)?;
+        let header_size = 8u64
+            .checked_add(header_bytes.len() as u64)
+            .ok_or_else(|| "Output header byte count overflow".to_string())?;
+        let size = header_size
+            .checked_add(payload_bytes)
+            .ok_or_else(|| "Output file byte count overflow".to_string())?;
         let fail = |e: std::io::Error| format!("Failed to write {}: {e}", path.display());
         let mut out = BufWriter::new(file);
         out.write_all(&(header_bytes.len() as u64).to_le_bytes())
             .and_then(|_| out.write_all(&header_bytes))
             .map_err(fail)?;
-        let header_size = 8 + header_bytes.len() as u64;
         Ok(Self {
             out,
             path: path.to_path_buf(),
-            size: header_size + end as u64,
+            size,
             written: header_size,
         })
     }
