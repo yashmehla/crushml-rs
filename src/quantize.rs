@@ -48,6 +48,19 @@ pub struct Int4PackedTensor {
     pub len: usize,
 }
 
+/// Salience-weighted (AWQ-style) packed signed INT4 quantization result.
+///
+/// Stores the quantized packed nibbles and block scales alongside positive
+/// per-channel scaling factors (`channel_scales`, length equal to the last
+/// dimension of `shape`) folded back during dequantization.
+#[derive(Debug, Clone)]
+pub struct Int4SalienceTensor {
+    pub packed: Int4PackedTensor,
+    pub channel_scales: Vec<f32>,
+    pub shape: Vec<usize>,
+    pub block_size: usize,
+}
+
 fn sanitize_f32(x: f32) -> f32 {
     if x.is_nan() {
         0.0
@@ -922,6 +935,217 @@ pub fn dequantize_int4_packed(q: &Int4PackedTensor, block_size: usize) -> Vec<f3
     out
 }
 
+fn validate_salience_inputs(
+    weights_len: usize,
+    shape: &[usize],
+    importance_len: usize,
+) -> Result<usize, String> {
+    if shape.is_empty() {
+        return Err("Shape must have at least one dimension.".to_string());
+    }
+    let expected_len = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| "Shape product overflows usize.".to_string())?;
+    let in_features = *shape.last().unwrap_or(&0);
+    if in_features == 0 {
+        return Err("Input channel dimension (last axis) must be non-zero.".to_string());
+    }
+    if expected_len == 0 {
+        return Err("Shape must contain a non-zero number of elements.".to_string());
+    }
+    if expected_len != weights_len {
+        return Err(format!(
+            "Shape product ({expected_len}) does not match weights length ({weights_len})."
+        ));
+    }
+    if importance_len != in_features {
+        return Err(format!(
+            "channel_importance length ({importance_len}) does not match input channel dimension ({in_features})."
+        ));
+    }
+    Ok(in_features)
+}
+
+fn salience_weighted_sse(
+    clean_weights: &[f32],
+    recon: &[f32],
+    norm_imp_sq: &[f64],
+    in_features: usize,
+) -> f64 {
+    let mut err = 0.0_f64;
+    for (idx, (&w, &r)) in clean_weights.iter().zip(recon.iter()).enumerate() {
+        let diff = w as f64 - r as f64;
+        err += norm_imp_sq[idx % in_features] * diff * diff;
+    }
+    err
+}
+
+/// Quantize `weights` into packed signed INT4 (`-7..=7`) using AWQ-style
+/// salience-weighted per-channel scaling.
+///
+/// The last dimension of `shape` is treated as the input-channel axis and must
+/// match `channel_importance.len()`. Each channel `j` is multiplied by a
+/// positive scale `s_j = (importance_j / geo_mean)^alpha` before calling
+/// [`quantize_int4_packed_with_clip_search`], and [`dequantize_int4_salience`]
+/// folds `1.0 / s_j` back on reconstruction. `alpha` is searched over
+/// `[0.0, 0.1, ..., 1.0]` (including unweighted baseline `alpha = 0.0`) to
+/// minimize importance-weighted squared reconstruction error.
+///
+/// Zero, negative, and non-finite entries in `channel_importance` are handled
+/// safely without panicking or producing `NaN`/`Inf` scales. If no entry is
+/// positive and finite, or if all entries are identical, unit scales are used.
+pub fn quantize_int4_salience(
+    weights: &[f32],
+    shape: &[usize],
+    block_size: usize,
+    channel_importance: &[f32],
+) -> Result<Int4SalienceTensor, String> {
+    const ALPHA_GRID: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+    const MIN_CHANNEL_SCALE: f64 = 1e-6;
+    const MAX_CHANNEL_SCALE: f64 = 1e6;
+
+    let in_features = validate_salience_inputs(weights.len(), shape, channel_importance.len())?;
+    let bs = block_size.max(8);
+    let clean_weights: Vec<f32> = weights.iter().map(|&w| sanitize_f32(w)).collect();
+
+    let mut imp_f64 = Vec::with_capacity(in_features);
+    let mut log_sum = 0.0_f64;
+    let mut pos_count = 0usize;
+    let mut max_imp = 0.0_f64;
+    for &raw in channel_importance {
+        let v = raw as f64;
+        if v.is_finite() && v > 0.0 {
+            imp_f64.push(v);
+            log_sum += v.ln();
+            pos_count += 1;
+            if v > max_imp {
+                max_imp = v;
+            }
+        } else {
+            imp_f64.push(0.0);
+        }
+    }
+
+    let unit_scales = vec![1.0_f32; in_features];
+    let baseline = Int4SalienceTensor {
+        packed: quantize_int4_packed_with_clip_search(&clean_weights, bs, false),
+        channel_scales: unit_scales.clone(),
+        shape: shape.to_vec(),
+        block_size: bs,
+    };
+    if pos_count == 0 || max_imp <= 0.0 || !max_imp.is_finite() {
+        return Ok(baseline);
+    }
+
+    let geo_mean = (log_sum / pos_count as f64).exp();
+    if !geo_mean.is_finite() || geo_mean <= 0.0 {
+        return Ok(baseline);
+    }
+
+    let norm_imp_sq: Vec<f64> = imp_f64
+        .iter()
+        .map(|&v| {
+            let n = v / max_imp;
+            n * n
+        })
+        .collect();
+    let ratios: Vec<f64> = imp_f64
+        .iter()
+        .map(|&v| if v > 0.0 { v / geo_mean } else { 1.0 })
+        .collect();
+    let is_uniform = ratios.iter().all(|&r| (r - 1.0).abs() <= 1e-12);
+    if is_uniform {
+        return Ok(baseline);
+    }
+
+    let mut best = baseline;
+    let mut best_err = salience_weighted_sse(
+        &clean_weights,
+        &dequantize_int4_salience(&best),
+        &norm_imp_sq,
+        in_features,
+    );
+    let mut scaled_weights = vec![0.0_f32; clean_weights.len()];
+
+    for &alpha in &ALPHA_GRID {
+        let scales: Vec<f32> = if alpha == 0.0 {
+            unit_scales.clone()
+        } else {
+            ratios
+                .iter()
+                .map(|&r| {
+                    let s = r.powf(alpha).clamp(MIN_CHANNEL_SCALE, MAX_CHANNEL_SCALE) as f32;
+                    if s.is_finite() && s > 0.0 {
+                        s
+                    } else {
+                        1.0
+                    }
+                })
+                .collect()
+        };
+
+        let mut overflowed = false;
+        for (idx, (&w, dst)) in clean_weights
+            .iter()
+            .zip(scaled_weights.iter_mut())
+            .enumerate()
+        {
+            let sv = (w as f64) * (scales[idx % in_features] as f64);
+            if !sv.is_finite() || sv.abs() > f32::MAX as f64 {
+                overflowed = true;
+                break;
+            }
+            *dst = sv as f32;
+        }
+        if overflowed {
+            continue;
+        }
+
+        let clip_options: &[bool] = if alpha == 0.0 {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for &clip_search in clip_options {
+            let cand = Int4SalienceTensor {
+                packed: quantize_int4_packed_with_clip_search(&scaled_weights, bs, clip_search),
+                channel_scales: scales.clone(),
+                shape: shape.to_vec(),
+                block_size: bs,
+            };
+            let recon = dequantize_int4_salience(&cand);
+            let err = salience_weighted_sse(&clean_weights, &recon, &norm_imp_sq, in_features);
+            if err.is_finite() && err < best_err {
+                best_err = err;
+                best = cand;
+            }
+        }
+    }
+
+    Ok(best)
+}
+
+/// Dequantize [`Int4SalienceTensor`] back to `f32`, folding the inverse
+/// per-channel scales back into the reconstructed weights.
+pub fn dequantize_int4_salience(q: &Int4SalienceTensor) -> Vec<f32> {
+    let mut out = dequantize_int4_packed(&q.packed, q.block_size.max(8));
+    let in_features = q.channel_scales.len();
+    if in_features == 0 {
+        return out;
+    }
+    for (idx, val) in out.iter_mut().enumerate() {
+        let s = q.channel_scales[idx % in_features] as f64;
+        let inv = if s.is_finite() && s > 0.0 {
+            1.0 / s
+        } else {
+            1.0
+        };
+        *val = ((*val as f64) * inv).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+    }
+    out
+}
+
 /// Compute cosine similarity between two equal-length slices.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     let (dot, denom) = cosine_terms(a, b);
@@ -1255,5 +1479,47 @@ mod tests {
             (i4_mean - target_i4 as f64).abs() < 5e-3,
             "INT4 stochastic mean {i4_mean} drifted from {target_i4}"
         );
+    }
+
+    #[test]
+    fn test_int4_salience_uniform_matches_unweighted_int4() {
+        let weights: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.03125).collect();
+        let shape = [4, 16];
+        let imp = vec![3.5_f32; 16];
+
+        let q_sal = quantize_int4_salience(&weights, &shape, 16, &imp).unwrap();
+        let q_base = quantize_int4_packed(&weights, 16);
+
+        assert_eq!(q_sal.packed.packed, q_base.packed);
+        assert_eq!(q_sal.packed.scales, q_base.scales);
+        assert!(q_sal.channel_scales.iter().all(|&s| (s - 1.0).abs() < 1e-6));
+        assert_eq!(
+            dequantize_int4_salience(&q_sal),
+            dequantize_int4_packed(&q_base, 16)
+        );
+    }
+
+    #[test]
+    fn test_int4_salience_degenerate_dequant_scales_are_safe() {
+        let weights = [0.25_f32; 8];
+        let mut q = quantize_int4_salience(&weights, &[1, 8], 8, &[1.0; 8]).unwrap();
+        q.channel_scales = vec![
+            0.0,
+            -2.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0,
+            2.0,
+            0.5,
+        ];
+        let out = dequantize_int4_salience(&q);
+        assert_eq!(out.len(), weights.len());
+        assert!(out.iter().all(|v| v.is_finite()));
+
+        q.channel_scales.clear();
+        let out_empty = dequantize_int4_salience(&q);
+        assert_eq!(out_empty.len(), weights.len());
+        assert!(out_empty.iter().all(|v| v.is_finite()));
     }
 }
