@@ -635,6 +635,61 @@ fn run_diff(baseline: &[TensorData], candidate: &[TensorData], json: bool) -> Ou
 }
 
 #[test]
+fn diff_only_changed_filters_both_formats_without_changing_rows() {
+    let ids = TensorData {
+        name: "retyped".into(),
+        dtype: DType::I8,
+        shape: vec![1],
+        raw: vec![1],
+    };
+    let baseline = [
+        TensorData::from_f32("stable", vec![1], &[1.0]),
+        TensorData::from_f32("modified", vec![1], &[2.0]),
+        TensorData::from_f32("removed", vec![1], &[3.0]),
+        ids.clone(),
+    ];
+    let candidate = [
+        baseline[0].clone(),
+        TensorData::from_f32("modified", vec![1], &[4.0]),
+        TensorData::from_f32("added", vec![1], &[5.0]),
+        TensorData {
+            dtype: DType::U8,
+            ..ids
+        },
+    ];
+
+    let text = run_diff_args(&baseline, &candidate, &["--only-changed"]);
+    assert!(text.status.success(), "{:?}", text.stderr);
+    let table = String::from_utf8(text.stdout).unwrap();
+    assert!(!table.contains("stable"));
+    for name in ["modified", "removed", "added", "retyped"] {
+        assert!(table.contains(name), "{table}");
+    }
+
+    let full = run_diff(&baseline, &candidate, true);
+    let mut expected: Vec<serde_json::Value> = serde_json::from_slice(&full.stdout).unwrap();
+    assert_eq!(expected.len(), 5);
+    expected.retain(|row| row["name"] != "stable");
+    let filtered = run_diff_args(&baseline, &candidate, &["--only-changed", "--json"]);
+    assert!(filtered.status.success());
+    let actual: Vec<serde_json::Value> = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn diff_only_changed_does_not_bypass_metric_checks() {
+    let zero = [TensorData::from_f32("zero", vec![1], &[0.0])];
+    let output = run_diff_args(
+        &zero,
+        &zero,
+        &["--only-changed", "--json", "--min-cosine", "0"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "[]");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("zero"));
+}
+
+#[test]
 fn test_diff_thresholds_preserve_output_and_enforce_inclusive_limits() {
     let baseline = [
         TensorData::from_f32("drifted", vec![2], &[1.0, 0.0]),

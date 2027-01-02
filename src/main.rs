@@ -180,6 +180,9 @@ enum Commands {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
+        /// Hide exact matches with unchanged dtype and size. Checks still run on all tensors.
+        #[arg(long)]
+        only_changed: bool,
         /// Fail if any comparable tensor has cosine below this limit (-1 to 1).
         #[arg(long, value_name = "F64", allow_negative_numbers = true, value_parser = parse_min_cosine)]
         min_cosine: Option<f64>,
@@ -949,6 +952,7 @@ fn main() {
             baseline,
             candidate,
             json,
+            only_changed,
             min_cosine,
             max_abs,
             strict,
@@ -957,14 +961,23 @@ fn main() {
                 eprintln!("Error: {e}");
                 process::exit(1);
             });
+            // Filter only the display, since hidden rows can still fail a metric check.
+            let visible = rows.iter().filter(|row| {
+                !(only_changed
+                    && row.status == "matched"
+                    && row.exact_match == Some(true)
+                    && row.dtype_changed == Some(false)
+                    && row.size_delta_bytes == 0)
+            });
             if json {
-                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                let output: Vec<_> = visible.collect();
+                println!("{}", serde_json::to_string_pretty(&output).unwrap());
             } else {
                 println!(
                     "{:<20} {:<12} {:>12} {:>10} {:>12}  Tensor",
                     "Status", "DType", "Delta(bytes)", "CosineSim", "MaxAbsDiff"
                 );
-                for row in &rows {
+                for row in visible {
                     let dtype = format!(
                         "{} -> {}",
                         row.baseline_dtype.unwrap_or("-"),
