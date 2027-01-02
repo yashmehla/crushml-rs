@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crushml::dequant::dequantize_safetensors;
 use crushml::engine::{
-    allocate_mixed_precision_budget, run_crush, run_crush_mmap, AllocPrecision, CrushConfig,
-    CrushResult, MixedPrecisionPlan, TensorBudgetProfile, INT4_BLOCK_SIZE,
-    INT4_SHAPES_METADATA_KEY, KEEP_FP16_METADATA_KEY,
+    allocate_mixed_precision_budget, quantize_checkpoint, run_crush, run_crush_mmap,
+    AllocPrecision, CrushConfig, CrushResult, MixedPrecisionPlan, TensorBudgetProfile,
+    INT4_BLOCK_SIZE, INT4_SHAPES_METADATA_KEY, KEEP_FP16_METADATA_KEY,
 };
 use crushml::quantize::{
     active_simd_backend, cosine_similarity, dequantize_f8_e4m3, dequantize_f8_e5m2,
@@ -4758,4 +4758,447 @@ fn test_fp8_e4m3_and_e5m2_encode_roundtrip_via_safetensors() {
     let r_e5m2 = dequantize_f8_e5m2(&quantize_f8_e5m2(&weights));
     assert!(cosine_similarity(&weights, &r_e4m3) > 0.998);
     assert!(cosine_similarity(&weights, &r_e5m2) > 0.994);
+}
+
+fn tensor_from_dtype_values(
+    name: &str,
+    dtype: DType,
+    shape: Vec<usize>,
+    values: &[f64],
+) -> TensorData {
+    let raw: Vec<u8> = match dtype {
+        DType::BF16 => values
+            .iter()
+            .flat_map(|&v| half::bf16::from_f64(v).to_le_bytes())
+            .collect(),
+        DType::F16 => values
+            .iter()
+            .flat_map(|&v| half::f16::from_f64(v).to_le_bytes())
+            .collect(),
+        DType::F64 => values.iter().flat_map(|&v| v.to_le_bytes()).collect(),
+        other => panic!("unsupported test dtype {other:?}"),
+    };
+    TensorData {
+        name: name.into(),
+        dtype,
+        shape,
+        raw,
+    }
+}
+
+fn assert_all_dequantized_finite(path: &Path, tmp_dir: &Path, label: &str) -> Vec<TensorData> {
+    let deq_path = tmp_dir.join(format!("deq_{label}.safetensors"));
+    dequantize_safetensors(path, &deq_path, INT4_BLOCK_SIZE).expect("dequantize output");
+    let tensors = read_safetensors(&deq_path).expect("read dequantized output");
+    for t in &tensors {
+        let vals = t.to_f32().expect("decode dequantized tensor");
+        for (idx, &v) in vals.iter().enumerate() {
+            assert!(
+                v.is_finite(),
+                "{label}: non-finite value {v} at tensor '{}' index {idx}",
+                t.name
+            );
+        }
+    }
+    tensors
+}
+
+#[test]
+fn test_decode_bf16_f16_f64_values_subnormals_and_edge_cases() {
+    let f16_sub = half::f16::from_bits(1);
+    let bf16_sub = half::bf16::from_bits(1);
+
+    let t_bf16 = TensorData {
+        name: "bf16".into(),
+        dtype: DType::BF16,
+        shape: vec![6],
+        raw: [
+            half::bf16::from_f32(0.0),
+            half::bf16::from_f32(-0.0),
+            half::bf16::from_f32(-1.5),
+            bf16_sub,
+            half::bf16::MAX,
+            half::bf16::NAN,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect(),
+    };
+    let d_bf16 = t_bf16.to_f32().unwrap();
+    assert_eq!(d_bf16[0], 0.0);
+    assert!(d_bf16[1].is_sign_negative() && d_bf16[1] == 0.0);
+    assert_eq!(d_bf16[2], -1.5);
+    assert_eq!(d_bf16[3], bf16_sub.to_f32());
+    assert!(d_bf16[3] > 0.0 && d_bf16[3].is_finite());
+    assert!(d_bf16[4] > 1e38 && d_bf16[4].is_finite());
+    assert!(d_bf16[5].is_nan());
+
+    let t_f16 = TensorData {
+        name: "f16".into(),
+        dtype: DType::F16,
+        shape: vec![6],
+        raw: [
+            half::f16::from_f32(0.0),
+            half::f16::from_f32(-0.0),
+            half::f16::from_f32(-2.25),
+            f16_sub,
+            half::f16::MAX,
+            half::f16::INFINITY,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect(),
+    };
+    let d_f16 = t_f16.to_f32().unwrap();
+    assert_eq!(d_f16[0], 0.0);
+    assert!(d_f16[1].is_sign_negative() && d_f16[1] == 0.0);
+    assert_eq!(d_f16[2], -2.25);
+    assert_eq!(d_f16[3], f16_sub.to_f32());
+    assert!(d_f16[3] > 0.0 && d_f16[3].is_finite());
+    assert_eq!(d_f16[4], 65504.0);
+    assert_eq!(d_f16[5], f32::INFINITY);
+
+    let t_f64 = tensor_from_dtype_values(
+        "f64",
+        DType::F64,
+        vec![6],
+        &[0.0, -3.125, 1e-300, 1e100, -1e100, f64::NAN],
+    );
+    let d_f64 = t_f64.to_f32().unwrap();
+    assert_eq!(d_f64[0], 0.0);
+    assert_eq!(d_f64[1], -3.125);
+    assert_eq!(d_f64[2], 0.0); // underflows below f32 subnormal range
+    assert_eq!(d_f64[3], f32::INFINITY); // overflows above f32::MAX
+    assert_eq!(d_f64[4], f32::NEG_INFINITY);
+    assert!(d_f64[5].is_nan());
+}
+
+#[test]
+fn test_run_and_quantize_handle_bf16_f16_f64_across_all_variants() {
+    let dir = TempDir::new("crushml_input_prec");
+    let values: Vec<f64> = (0..128)
+        .map(|i| {
+            let x = ((i as f64) - 64.0) * 0.03125;
+            if i == 64 {
+                0.0
+            } else {
+                x
+            }
+        })
+        .collect();
+    let quantized_variants = ["fp16", "int8_tensor", "int8_channel", "int4_packed"];
+
+    for dtype in [DType::BF16, DType::F16, DType::F64] {
+        let dtype_name = dtype.as_str().to_ascii_lowercase();
+        let model = dir.path().join(format!("model_{dtype_name}.safetensors"));
+        let tensor = tensor_from_dtype_values("layer.weight", dtype.clone(), vec![4, 32], &values);
+        let reference = tensor.to_f32().unwrap();
+        write_safetensors(&model, &[tensor], None).unwrap();
+
+        // `crushml run` sweep across all variants
+        let res = run_crush(&CrushConfig {
+            model_path: Some(model.clone()),
+            output_dir: dir.path().join(format!("out_{dtype_name}")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res.variants.len(), 5);
+        for v in &res.variants {
+            assert!(
+                v.cosine_sim.is_finite(),
+                "{dtype_name}/{} cosine_sim",
+                v.variant
+            );
+            assert!(
+                v.max_abs_diff.is_finite(),
+                "{dtype_name}/{} max_abs_diff",
+                v.variant
+            );
+            assert!(v.size_kb.is_finite(), "{dtype_name}/{} size_kb", v.variant);
+            if let Some(sqnr) = v.sqnr_db {
+                assert!(sqnr.is_finite(), "{dtype_name}/{} sqnr_db", v.variant);
+            }
+            if let Some(err) = v.rmse {
+                assert!(err.is_finite(), "{dtype_name}/{} rmse", v.variant);
+            }
+            if v.variant == "fp16" {
+                assert!(
+                    v.cosine_sim > 0.9999,
+                    "{dtype_name} fp16 cosine {}",
+                    v.cosine_sim
+                );
+                if dtype == DType::F16 {
+                    assert_eq!(v.max_abs_diff, 0.0, "F16 -> fp16 should be lossless");
+                }
+            } else if v.variant == "int8_tensor" || v.variant == "int8_channel" {
+                assert!(
+                    v.cosine_sim > 0.999,
+                    "{dtype_name}/{} cosine {}",
+                    v.variant,
+                    v.cosine_sim
+                );
+            } else if v.variant == "int4_packed" {
+                assert!(
+                    v.cosine_sim > 0.98,
+                    "{dtype_name} int4 cosine {}",
+                    v.cosine_sim
+                );
+            }
+            if v.variant != "fp32_baseline" {
+                assert_all_dequantized_finite(
+                    Path::new(&v.artifact),
+                    dir.path(),
+                    &format!("run_{dtype_name}_{}", v.variant),
+                );
+            }
+        }
+
+        // `crushml quantize` for each of the 4 quantized variants
+        for prec in quantized_variants {
+            let out_path = dir
+                .path()
+                .join(format!("quant_{dtype_name}_{prec}.safetensors"));
+            let written = quantize_checkpoint(&model, prec, &out_path).unwrap();
+            assert!(written > 0);
+            let deq = assert_all_dequantized_finite(
+                &out_path,
+                dir.path(),
+                &format!("quant_{dtype_name}_{prec}"),
+            );
+            let recon = deq[0].to_f32().unwrap();
+            let sim = cosine_similarity(&reference, &recon);
+            if prec == "fp16" {
+                assert!(sim > 0.9999, "{dtype_name}/{prec} cosine {sim}");
+                if dtype == DType::F16 {
+                    assert_eq!(
+                        recon, reference,
+                        "F16 -> fp16 quantize should preserve values"
+                    );
+                }
+            } else if prec == "int4_packed" {
+                assert!(sim > 0.98, "{dtype_name}/{prec} cosine {sim}");
+            } else {
+                assert!(sim > 0.999, "{dtype_name}/{prec} cosine {sim}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_bf16_f16_f64_non_finite_and_overflow_inputs_do_not_leak_nan() {
+    let dir = TempDir::new("crushml_nonfinite");
+    let cases = [
+        (
+            DType::BF16,
+            vec![
+                0.0,
+                -0.0,
+                1.0,
+                -2.0,
+                1e20,  // valid BF16, overflows F16
+                -1e20, // valid BF16, underflows F16
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                1e-40, // BF16 subnormal
+                0.5,
+                -0.5,
+                3.0,
+                -3.0,
+                0.25,
+                -0.25,
+            ],
+        ),
+        (
+            DType::F16,
+            vec![
+                0.0,
+                -0.0,
+                1.0,
+                -2.0,
+                65504.0,
+                -65504.0,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                half::f16::from_bits(1).to_f64(),
+                0.5,
+                -0.5,
+                3.0,
+                -3.0,
+                0.25,
+                -0.25,
+            ],
+        ),
+        (
+            DType::F64,
+            vec![
+                0.0,
+                -0.0,
+                1.0,
+                -2.0,
+                1e100,  // overflows f32
+                -1e100, // overflows f32
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                1e-300, // underflows f32
+                0.5,
+                -0.5,
+                3.0,
+                -3.0,
+                0.25,
+                -0.25,
+            ],
+        ),
+    ];
+
+    for (dtype, vals) in cases {
+        let dtype_name = dtype.as_str().to_ascii_lowercase();
+        let model = dir.path().join(format!("nf_{dtype_name}.safetensors"));
+        let tensor = tensor_from_dtype_values("nf.weight", dtype.clone(), vec![2, 8], &vals);
+        write_safetensors(&model, &[tensor], None).unwrap();
+
+        let res = run_crush(&CrushConfig {
+            model_path: Some(model.clone()),
+            output_dir: dir.path().join(format!("nf_out_{dtype_name}")),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // results.json must be valid JSON with no NaN leakage.
+        let json_text = fs::read_to_string(&res.results_path).unwrap();
+        let _parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+
+        for v in &res.variants {
+            assert!(
+                v.cosine_sim.is_finite(),
+                "{dtype_name}/{} cosine_sim",
+                v.variant
+            );
+            assert!(
+                v.max_abs_diff.is_finite(),
+                "{dtype_name}/{} max_abs_diff",
+                v.variant
+            );
+            assert!(v.size_kb.is_finite(), "{dtype_name}/{} size_kb", v.variant);
+            if v.variant != "fp32_baseline" {
+                let deq = assert_all_dequantized_finite(
+                    Path::new(&v.artifact),
+                    dir.path(),
+                    &format!("nf_run_{dtype_name}_{}", v.variant),
+                );
+                if dtype == DType::BF16 && v.variant == "fp16" {
+                    let out = deq[0].to_f32().unwrap();
+                    assert_eq!(out[4], half::f16::MAX.to_f32());
+                    assert_eq!(out[5], half::f16::MIN.to_f32());
+                    assert_eq!(out[6], 0.0); // NaN sanitized to 0.0
+                }
+            }
+        }
+
+        for prec in ["fp16", "int8_tensor", "int8_channel", "int4_packed"] {
+            let out_path = dir
+                .path()
+                .join(format!("nf_q_{dtype_name}_{prec}.safetensors"));
+            quantize_checkpoint(&model, prec, &out_path).unwrap();
+            assert_all_dequantized_finite(
+                &out_path,
+                dir.path(),
+                &format!("nf_q_{dtype_name}_{prec}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_subnormal_only_bf16_f16_f64_tensors_quantize_gracefully() {
+    let dir = TempDir::new("crushml_subnormal");
+    let f16_tiny = half::f16::from_bits(1).to_f64();
+    let bf16_tiny = half::bf16::from_bits(1).to_f64();
+    let cases = [
+        (DType::BF16, vec![bf16_tiny; 16]),
+        (DType::F16, vec![f16_tiny; 16]),
+        (DType::F64, vec![1e-12; 16]),
+    ];
+
+    for (dtype, vals) in cases {
+        let dtype_name = dtype.as_str().to_ascii_lowercase();
+        let model = dir.path().join(format!("sub_{dtype_name}.safetensors"));
+        let tensor = tensor_from_dtype_values("sub.weight", dtype.clone(), vec![2, 8], &vals);
+        write_safetensors(&model, &[tensor], None).unwrap();
+
+        let res = run_crush(&CrushConfig {
+            model_path: Some(model.clone()),
+            output_dir: dir.path().join(format!("sub_out_{dtype_name}")),
+            ..Default::default()
+        })
+        .unwrap();
+        for v in &res.variants {
+            assert!(v.cosine_sim.is_finite());
+            assert!(v.max_abs_diff.is_finite());
+            if v.variant != "fp32_baseline" {
+                let deq = assert_all_dequantized_finite(
+                    Path::new(&v.artifact),
+                    dir.path(),
+                    &format!("sub_{dtype_name}_{}", v.variant),
+                );
+                let out = deq[0].to_f32().unwrap();
+                if dtype == DType::F16 {
+                    // Smallest F16 subnormal (~5.96e-8) exceeds the 1e-8 scale floor, so it is preserved.
+                    if v.variant == "fp16" {
+                        assert!(out.iter().all(|&x| x == f16_tiny as f32));
+                    } else {
+                        assert!(
+                            out.iter().all(|&x| x.is_finite() && x > 0.0),
+                            "{dtype_name}/{}",
+                            v.variant
+                        );
+                    }
+                } else if v.variant == "int8_tensor"
+                    || v.variant == "int8_channel"
+                    || v.variant == "int4_packed"
+                {
+                    // BF16 subnormal (~9.18e-41) and 1e-12 are <= 1e-8, hitting scale=1.0 -> 0.0.
+                    assert!(out.iter().all(|&x| x == 0.0), "{dtype_name}/{}", v.variant);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cli_quantize_accepts_bf16_and_f16_inputs() {
+    let dir = TempDir::new("crushml_cli_prec");
+    let bin = env!("CARGO_BIN_EXE_crushml");
+    let model = dir.path().join("hf_bf16.safetensors");
+    let vals: Vec<f64> = (0..64).map(|i| ((i as f64) - 32.0) * 0.0625).collect();
+    write_safetensors(
+        &model,
+        &[tensor_from_dtype_values(
+            "w",
+            DType::BF16,
+            vec![4, 16],
+            &vals,
+        )],
+        None,
+    )
+    .unwrap();
+
+    for prec in ["fp16", "int8_tensor", "int8_channel", "int4_packed"] {
+        let out_path = dir.path().join(format!("cli_{prec}.safetensors"));
+        let output = Command::new(bin)
+            .args(["quantize"])
+            .arg(&model)
+            .args(["--precision", prec, "-o"])
+            .arg(&out_path)
+            .output()
+            .expect("run crushml quantize on BF16 input");
+        assert!(
+            output.status.success(),
+            "prec={prec} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_all_dequantized_finite(&out_path, dir.path(), &format!("cli_bf16_{prec}"));
+    }
 }

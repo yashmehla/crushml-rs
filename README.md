@@ -460,6 +460,27 @@ through the `fp32_baseline`, `fp16`, `int8_tensor`, `int8_channel`, and
 `F8_E4M3` and `F8_E5M2` tensors can be read and decoded to `f32`, but they are
 already one byte per value, so the sweep copies them through unchanged.
 
+**What should I expect when quantizing `F16`, `BF16`, or `F64` checkpoints?**
+All three are decoded to `f32` (`src/safetensors.rs` `decode_f32`) before
+quantization, so precision and range limits apply at decode and quantize time:
+
+- **`F16` input:** `fp16` round-trips cleanly within `±65504.0` (including `F16` subnormals).
+  `int8_tensor`, `int8_channel`, and `int4_packed` apply symmetric quantization; because
+  the smallest `F16` subnormal (`~5.96e-8`) is above the `1e-8` scale floor, even subnormal
+  `F16` tensors remain non-zero when quantized to INT8/INT4.
+- **`BF16` input:** `BF16` shares `F32`'s exponent range (`~±3.39e38`) with 7 mantissa bits.
+  When writing the `fp16` variant, values outside `±65504.0` saturate to `±f16::MAX` instead
+  of overflowing to `±inf`, and values below `F16`'s subnormal minimum (`~5.96e-8`) underflow
+  to `0.0`. For INT8/INT4, tensors whose maximum absolute value is `<= 1e-8` (including
+  `BF16` subnormals down to `~9.18e-41`) fall back to `scale = 1.0` and round to `0.0`.
+- **`F64` input:** Decoded via `as f32`; finite values outside `f32::MAX` overflow to `±inf`
+  before sanitization clamps them to `[f32::MIN, f32::MAX]` (or `[f16::MIN, f16::MAX]` for
+  `fp16`), and tiny `F64` subnormals underflow to `0.0`.
+- **Non-finite inputs:** During quantization, `NaN` maps to `0.0` and `±inf` clamps to
+  `f32::MAX` / `f32::MIN` (then `±65504.0` for `fp16`), so quantized outputs stay finite.
+  In sweep reports, non-finite `cosine_sim` / `max_abs_diff` values become `0.0`, and
+  undefined `sqnr_db` / `rmse` metrics are omitted.
+
 **Why are non-float tensors preserved verbatim?**
 Tensors like `I64` `embeddings.position_ids`, other integer tensors, and
 `BOOL` tensors hold exact values — indices and flags, not weights.
