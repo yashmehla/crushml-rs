@@ -91,6 +91,8 @@ crushml run model.safetensors --json
 # Compare checkpoints by tensor name
 crushml diff baseline.safetensors candidate.safetensors
 crushml diff baseline.safetensors candidate.safetensors --json
+# Fail a CI job if a tensor falls outside the accepted fidelity limits
+crushml diff baseline.safetensors candidate.safetensors --min-cosine 0.99 --max-abs 0.05 --strict
 
 # Display build information and active Rayon worker count
 crushml info
@@ -111,6 +113,18 @@ tensors. Matching same-dtype non-float tensors (`I64`, `I32`, `I16`, `U64`, `U32
 rather than failing as unsupported. Unavailable metrics appear as `N/A` (`null`
 in JSON), with a missing status or a reason. A zero norm leaves only cosine
 similarity undefined.
+
+Use `--min-cosine <F64>` (finite, from -1 to 1) and/or `--max-abs <F64>`
+(finite, non-negative) to gate a CI comparison. A tensor passes a limit at
+equality; a requested metric that is unavailable for a matching name and shape
+fails the check rather than silently passing. For same-dtype non-float tensors
+with only exact equality or integer maximum absolute difference, only an
+available numeric metric can satisfy its threshold. Missing or shape-mismatched
+tensors fail only with `--strict`, which can also be used independently of the
+metric limits. On a failed check, `diff` still writes the complete, unchanged
+table or JSON array to stdout, reports violations on stderr, and exits with
+status 1. Invalid threshold arguments exit with status 2. Without these flags,
+`diff` remains a report-only command.
 
 ---
 
@@ -154,6 +168,9 @@ The recommended variant still uses the existing cosine-drop budget.
 | Root and subcommands | `-h`, `--help` | Print help for the current command. |
 | run | `-o`, `--output <DIR>` | Write artifacts and reports here (default `.crushml`). |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
+| diff | `--min-cosine <F64>` | Fail the comparison if a comparable tensor has cosine similarity below this limit. |
+| diff | `--max-abs <F64>` | Fail the comparison if a comparable tensor has a greater maximum absolute difference. |
+| diff | `--strict` | Also fail for missing or shape-mismatched tensors. |
 | run | `--demo` | Benchmark the built-in model. |
 | run | `-j`, `--threads <N>` | Use a dedicated Rayon pool with N workers (N ≥ 1) for the SafeTensors sweep. |
 | run | `--mmap` | Read the input `.safetensors` file or sharded checkpoint via memory mapping (`memmap2`). Cannot be combined with `--demo` or `--format gguf`. |
