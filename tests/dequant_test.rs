@@ -350,10 +350,16 @@ fn invalid_int4_shape_metadata_is_rejected() {
     );
 
     let mut bad_json = BTreeMap::new();
-    bad_json.insert(INT4_SHAPES_METADATA_KEY.to_string(), "{not-json".to_string());
+    bad_json.insert(
+        INT4_SHAPES_METADATA_KEY.to_string(),
+        "{not-json".to_string(),
+    );
     write_safetensors(&malformed, &tensors, Some(bad_json)).unwrap();
     let err = dequantize_safetensors(&malformed, &output, 32).unwrap_err();
-    assert!(err.contains(INT4_SHAPES_METADATA_KEY), "unexpected error: {err}");
+    assert!(
+        err.contains(INT4_SHAPES_METADATA_KEY),
+        "unexpected error: {err}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

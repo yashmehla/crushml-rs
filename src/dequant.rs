@@ -190,25 +190,26 @@ pub fn dequantize_safetensors(
             DType::U8 => {
                 if let Some(scale_tensor) = scale_by_name.get(scale_key.as_str()) {
                     let scales = decode_scales(scale_tensor)?;
-                    let (elem_len, out_shape) =
-                        if let Some(orig_shape) = int4_shapes.get(&tensor.name) {
-                            let orig_len = checked_element_count(&tensor.name, orig_shape)?;
-                            if orig_len.div_ceil(2) != tensor.raw.len() {
-                                return Err(format!(
+                    let (elem_len, out_shape) = if let Some(orig_shape) =
+                        int4_shapes.get(&tensor.name)
+                    {
+                        let orig_len = checked_element_count(&tensor.name, orig_shape)?;
+                        if orig_len.div_ceil(2) != tensor.raw.len() {
+                            return Err(format!(
                                     "Packed INT4 tensor '{}' metadata shape {:?} ({} element(s)) does not match packed byte length {}",
                                     tensor.name,
                                     orig_shape,
                                     orig_len,
                                     tensor.raw.len()
                                 ));
-                            }
-                            (orig_len, orig_shape.clone())
-                        } else {
-                            let padded_len = tensor.raw.len().checked_mul(2).ok_or_else(|| {
-                                format!("Packed INT4 tensor '{}' is too large", tensor.name)
-                            })?;
-                            (padded_len, vec![padded_len])
-                        };
+                        }
+                        (orig_len, orig_shape.clone())
+                    } else {
+                        let padded_len = tensor.raw.len().checked_mul(2).ok_or_else(|| {
+                            format!("Packed INT4 tensor '{}' is too large", tensor.name)
+                        })?;
+                        (padded_len, vec![padded_len])
+                    };
                     let expected_scales = if elem_len == 0 {
                         0
                     } else {
