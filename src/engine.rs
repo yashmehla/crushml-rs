@@ -13,7 +13,7 @@ use crate::codegen::{
     generate_onnx_rust_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
     generate_ts_web_snippet,
 };
-use crate::gguf::{write_gguf, GgufQuantization};
+use crate::gguf::{GgufQuantization, GgufWriter};
 use crate::onnx::{self, Precision};
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
@@ -1599,35 +1599,30 @@ pub struct GgufArtifact {
     pub max_abs_diff: f64,
 }
 
-fn gguf_artifact_fidelity(path: &Path, tensors: &[TensorData]) -> Result<(f64, f64), String> {
-    let parsed = crate::gguf_reader::read_gguf(path)?;
-    let mut drift = Drift::default();
+/// One GGUF file being written, with the drift of the tensors stored so far.
+struct GgufOutput {
+    label: &'static str,
+    path: PathBuf,
+    writer: GgufWriter,
+    drift: Drift,
+}
 
-    for orig in tensors {
-        if !orig.dtype.is_float() {
-            continue;
-        }
-        let exported = parsed
-            .tensor(&orig.name)
-            .ok_or_else(|| format!("Exported GGUF missing tensor '{}'", orig.name))?;
-        let base = orig.to_f32()?;
-        let recon = exported.to_f32()?;
-        if base.len() != recon.len() {
-            return Err(format!(
-                "Exported GGUF tensor '{}' length mismatch: expected {}, got {}",
-                orig.name,
-                base.len(),
-                recon.len()
-            ));
-        }
-        drift.add(&base, &recon);
+impl GgufOutput {
+    fn finish(self) -> Result<GgufArtifact, String> {
+        let size_bytes = self.writer.finish()?;
+        let (cosine_similarity, max_abs_diff) = if self.drift.sample_count == 0 {
+            (1.0, 0.0)
+        } else {
+            (round6(self.drift.cosine()), round6(self.drift.max_abs_diff))
+        };
+        Ok(GgufArtifact {
+            quantization: self.label.to_string(),
+            path: self.path.display().to_string(),
+            size_bytes,
+            cosine_similarity,
+            max_abs_diff,
+        })
     }
-
-    if drift.sample_count == 0 {
-        return Ok((1.0, 0.0));
-    }
-
-    Ok((round6(drift.cosine()), round6(drift.max_abs_diff)))
 }
 
 /// Summary of a GGUF export operation.
@@ -1711,7 +1706,9 @@ pub fn run_gguf_export(config: &CrushConfig) -> Result<GgufExportResult, String>
 /// Export GGUF tensor containers for an explicit subset and order of quantization types.
 ///
 /// Rejects empty or duplicate selections before reading inputs or creating output files,
-/// and computes per-artifact `cosine_similarity` and `max_abs_diff`. `Q8_1` is an
+/// and computes per-artifact `cosine_similarity` and `max_abs_diff`. Tensors are read,
+/// converted and written one at a time, so the largest tensor sets the peak memory use
+/// rather than the size of the checkpoint. `Q8_1` is an
 /// intermediate GGML dot-product format (not a standard stored model weight format), and
 /// exported files are tensor containers rather than inference-ready models.
 pub fn run_gguf_export_with_types(
@@ -1723,10 +1720,10 @@ pub fn run_gguf_export_with_types(
         return Err("GGUF export is not supported for .onnx input".into());
     }
 
-    let (source_model, tensors) = if config.demo {
+    let (source_model, mut source) = if config.demo {
         (
             "demo_mlp_safetensors (64-256-128-8)".to_string(),
-            generate_demo_tensors(config.seed),
+            TensorSource::Memory(generate_demo_tensors(config.seed)),
         )
     } else {
         let path = config
@@ -1736,11 +1733,12 @@ pub fn run_gguf_export_with_types(
 
         (
             path.display().to_string(),
-            crate::safetensors::read_safetensors(path)?,
+            TensorSource::File(CheckpointReader::open(path)?),
         )
     };
 
-    if tensors.is_empty() {
+    let infos = source.infos();
+    if infos.is_empty() {
         return Err("Input file contains 0 tensors".into());
     }
 
@@ -1756,26 +1754,46 @@ pub fn run_gguf_export_with_types(
     fs::create_dir(&run_dir).map_err(|error| error.to_string())?;
 
     let export = (|| {
-        let mut artifacts = Vec::with_capacity(quantizations.len());
+        let mut outputs = quantizations
+            .iter()
+            .map(|&quantization| {
+                let (filename, label) = gguf_quantization_spec(quantization);
+                let path = run_dir.join(filename);
+                Ok(GgufOutput {
+                    label,
+                    writer: GgufWriter::create(&path, &infos, quantization)?,
+                    path,
+                    drift: Drift::default(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
 
-        for &quantization in quantizations {
-            let (filename, name) = gguf_quantization_spec(quantization);
-            let path = run_dir.join(filename);
-            let size_bytes = write_gguf(&path, &tensors, quantization)?;
-            let (cosine_similarity, max_abs_diff) = gguf_artifact_fidelity(&path, &tensors)?;
-
-            artifacts.push(GgufArtifact {
-                quantization: name.to_string(),
-                path: path.display().to_string(),
-                size_bytes,
-                cosine_similarity,
-                max_abs_diff,
-            });
+        // Only one source tensor is in memory at a time, however many files are written.
+        for index in 0..infos.len() {
+            source.with_tensor_bytes(index, |info, raw| {
+                let base = if info.dtype.is_float() {
+                    Some(decode_f32(&info.dtype, &info.name, raw)?)
+                } else {
+                    None
+                };
+                for output in &mut outputs {
+                    let stored = output.writer.push(raw)?;
+                    if let Some(base) = &base {
+                        output.drift.add(base, &stored.to_f32()?);
+                    }
+                }
+                Ok(())
+            })?;
         }
+
+        let artifacts = outputs
+            .into_iter()
+            .map(GgufOutput::finish)
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(GgufExportResult {
             source_model,
-            tensor_count: tensors.len(),
+            tensor_count: infos.len(),
             output_dir: run_dir.display().to_string(),
             artifacts,
         })
