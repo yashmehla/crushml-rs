@@ -138,11 +138,12 @@ status 1. Invalid threshold arguments exit with status 2. Without these flags,
 
 ## Quantization fidelity metrics
 
-The `run` output in `results.json`, `--json`, and `report.md` includes SQNR
+The `run` summary table, `results.json`, `--json`, and `report.md` include SQNR
 (signal-to-quantization-noise ratio in dB) and RMSE (root mean squared error)
 for each variant, alongside cosine similarity. Both aggregate over all decoded
 floating-point weights, not averages of per-tensor metrics; non-floating-point
-tensors copied verbatim do not affect them.
+tensors copied verbatim do not affect them. The terminal table shows SQNR to
+two decimal places and RMSE to six, with `N/A` for unavailable values.
 
 - `sqnr_db` = 10 × log₁₀(sum of squared original values / sum of squared errors).
   Higher is better, and negative values are possible. Exact nonzero

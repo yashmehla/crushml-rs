@@ -853,10 +853,18 @@ fn main() {
                     println!("Rayon threads: {count}");
                 }
                 println!(
-                    "{:<14} {:<10} {:>11} {:>8} {:>10} {:>8} {:>9}",
-                    "Variant", "DType", "Size", "Saved", "CosineSim", "Flips", "p50(ms)"
+                    "{:<14} {:<10} {:>11} {:>8} {:>10} {:>10} {:>10} {:>8} {:>9}",
+                    "Variant",
+                    "DType",
+                    "Size",
+                    "Saved",
+                    "CosineSim",
+                    "SQNR (dB)",
+                    "RMSE",
+                    "Flips",
+                    "p50(ms)"
                 );
-                println!("{}", "-".repeat(76));
+                println!("{}", "-".repeat(98));
                 for v in &res.variants {
                     let star = if v.variant == res.recommended_variant {
                         "*"
@@ -864,13 +872,17 @@ fn main() {
                         " "
                     };
                     println!(
-                        "{}{:<13} {:<10} {:>11} {:>7.1}% {:>10.6} {:>8} {:>9.4}",
+                        "{}{:<13} {:<10} {:>11} {:>7.1}% {:>10.6} {:>10} {:>10} {:>8} {:>9.4}",
                         star,
                         v.variant,
                         v.dtype,
                         format_bytes_kb(v.size_kb),
                         v.size_reduction_pct,
                         v.cosine_sim,
+                        v.sqnr_db
+                            .map_or_else(|| "N/A".to_string(), |n| format!("{n:.2}")),
+                        v.rmse
+                            .map_or_else(|| "N/A".to_string(), |n| format!("{n:.6}")),
                         v.flipped_samples,
                         v.p50_ms
                     );

@@ -254,6 +254,62 @@ fn quiet_run_suppresses_the_summary_but_keeps_json_and_errors() {
 }
 
 #[test]
+fn run_summary_shows_quality_metrics_from_the_saved_report() {
+    let dir = TempDir::new("summary_metrics");
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--output"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let header = text
+        .lines()
+        .find(|line| line.starts_with("Variant"))
+        .unwrap();
+    assert!(header.contains("SQNR (dB)"));
+    assert!(header.contains("RMSE"));
+
+    let run = fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report: CrushResult =
+        serde_json::from_slice(&fs::read(run.join("results.json")).unwrap()).unwrap();
+    assert!(report.variants.iter().any(|v| v.sqnr_db.is_none()));
+    assert!(report.variants.iter().any(|v| v.sqnr_db.is_some()));
+    for v in report.variants {
+        let row = text
+            .lines()
+            .find(|line| {
+                line.trim_start()
+                    .trim_start_matches('*')
+                    .split_whitespace()
+                    .next()
+                    == Some(v.variant.as_str())
+            })
+            .unwrap();
+        let cells: Vec<_> = row.split_whitespace().rev().collect();
+        assert_eq!(
+            cells[3],
+            v.sqnr_db
+                .map_or_else(|| "N/A".to_string(), |n| format!("{n:.2}"))
+        );
+        assert_eq!(
+            cells[2],
+            v.rmse
+                .map_or_else(|| "N/A".to_string(), |n| format!("{n:.6}"))
+        );
+    }
+}
+
+#[test]
 fn test_cli_demo_json_stdout() {
     let dir = TempDir::new("crushml_cli_demo");
     let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
