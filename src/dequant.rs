@@ -84,6 +84,17 @@ pub fn dequantize_safetensors(
     output: &Path,
     block_size: usize,
 ) -> Result<DequantSummary, String> {
+    dequantize_safetensors_with_options(input, output, block_size, false)
+}
+
+/// Dequantize as in [`dequantize_safetensors`], optionally omitting `crushml_*`
+/// keys from the output metadata. Input metadata is still used to reconstruct INT4 shapes.
+pub fn dequantize_safetensors_with_options(
+    input: &Path,
+    output: &Path,
+    block_size: usize,
+    strip_metadata: bool,
+) -> Result<DequantSummary, String> {
     if block_size < 8 {
         return Err(format!(
             "--block-size must be at least 8 (got {block_size})"
@@ -257,11 +268,11 @@ pub fn dequantize_safetensors(
         }
     }
 
-    let metadata: Option<BTreeMap<String, String>> = if file.metadata.is_empty() {
-        None
-    } else {
-        Some(file.metadata)
-    };
+    let mut metadata = file.metadata;
+    if strip_metadata {
+        metadata.retain(|key, _| !key.starts_with("crushml_"));
+    }
+    let metadata = (!metadata.is_empty()).then_some(metadata);
     let output_tensors = out_tensors.len();
     let bytes_written = write_safetensors(output, &out_tensors, metadata)?;
 

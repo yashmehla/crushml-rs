@@ -184,6 +184,64 @@ fn roundtrip_dequant_all_formats_and_passthrough() {
 }
 
 #[test]
+fn strip_metadata_keeps_user_keys_and_reconstructed_int4_tensor() {
+    let dir = temp_dir("strip_metadata");
+    let input = dir.join("int4.safetensors");
+    let output = dir.join("f32.safetensors");
+    let stripped = dir.join("stripped.safetensors");
+
+    let weights = sample_weights(15);
+    let q = quantize_int4_packed(&weights, 32);
+    let tensors = [
+        TensorData {
+            name: "w".into(),
+            dtype: DType::U8,
+            shape: vec![q.packed.len()],
+            raw: q.packed,
+        },
+        TensorData::from_f32("w.scale", vec![q.scales.len()], &q.scales),
+    ];
+    let user_keys = BTreeMap::from([
+        ("author".into(), "example".into()),
+        ("crushml".into(), "not a prefixed key".into()),
+    ]);
+    let mut metadata = user_keys.clone();
+    metadata.insert("crushml_variant".into(), "int4_packed".into());
+    metadata.insert(INT4_SHAPES_METADATA_KEY.into(), r#"{"w":[3,5]}"#.into());
+    write_safetensors(&input, &tensors, Some(metadata.clone())).unwrap();
+
+    for (path, args) in [(&output, &[][..]), (&stripped, &["--strip-metadata"][..])] {
+        let run = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .arg("dequant")
+            .arg(&input)
+            .arg("-o")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    let default = read_safetensors_with_metadata(&output).unwrap();
+    let clean = read_safetensors_with_metadata(&stripped).unwrap();
+    assert_eq!(default.metadata, metadata);
+    assert_eq!(clean.metadata, user_keys);
+    assert_eq!(clean.tensors.len(), 1);
+    let weight = &clean.tensors[0];
+    assert_eq!(weight.name, "w");
+    assert_eq!(weight.dtype, DType::F32);
+    assert_eq!(weight.shape, [3, 5]);
+    assert_eq!(weight.raw, default.tensors[0].raw);
+    assert!(cosine_similarity(&weights, &f32_from_raw(&weight.raw)) >= 0.98);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn roundtrip_dequant_custom_block_size_and_validation() {
     let dir = temp_dir("blocksize");
     let input = dir.join("int4_bs16.safetensors");

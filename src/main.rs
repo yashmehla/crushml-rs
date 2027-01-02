@@ -11,7 +11,7 @@ use crushml::codegen::{
     generate_onnx_python_snippet, generate_onnx_rust_snippet, generate_python_snippet,
     generate_rust_snippet, generate_ts_bundle_snippet,
 };
-use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
+use crushml::dequant::{dequantize_safetensors_with_options, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::{diff_checkpoints, DiffSummary, TensorDiff};
 use crushml::engine::{
     format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, parse_keep_fp16,
@@ -180,6 +180,9 @@ enum Commands {
         /// Block size used when unpacking packed INT4 tensors.
         #[arg(long, default_value_t = DEFAULT_INT4_BLOCK_SIZE)]
         block_size: usize,
+        /// Omit crushml_* keys from output metadata, preserving other keys.
+        #[arg(long)]
+        strip_metadata: bool,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -1117,9 +1120,15 @@ fn main() {
             input,
             output,
             block_size,
+            strip_metadata,
             json,
         } => {
-            let summary = match dequantize_safetensors(&input, &output, block_size) {
+            let summary = match dequantize_safetensors_with_options(
+                &input,
+                &output,
+                block_size,
+                strip_metadata,
+            ) {
                 Ok(summary) => summary,
                 Err(error) => {
                     eprintln!("Error: {error}");
