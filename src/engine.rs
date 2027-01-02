@@ -310,6 +310,7 @@ fn declare_outputs(
 }
 
 /// The tensor list and metadata of a variant's output file.
+#[allow(clippy::too_many_arguments)]
 fn variant_header(
     variant: usize,
     infos: &[TensorInfo],
