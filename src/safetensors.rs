@@ -240,6 +240,7 @@ fn parse_header_entries(
     let mut tensors = Vec::new();
     let mut metadata = BTreeMap::new();
     let mut offsets = Vec::new();
+    let mut spans: Vec<(u64, u64, String)> = Vec::new();
     for (name, val) in raw_map {
         if name == "__metadata__" {
             metadata = serde_json::from_value(val)
@@ -270,13 +271,48 @@ fn parse_header_entries(
         if end < start || end > payload_len {
             return Err(format!("Out-of-bounds offsets for tensor '{name}'"));
         }
+        let elem_count = entry.shape.iter().try_fold(1u64, |acc, &dim| {
+            u64::try_from(dim)
+                .ok()
+                .and_then(|d| acc.checked_mul(d))
+                .ok_or_else(|| format!("Shape overflow for tensor '{name}': {:?}", entry.shape))
+        })?;
+        let expected_bytes = elem_count
+            .checked_mul(dtype.size_bytes() as u64)
+            .ok_or_else(|| {
+                format!(
+                    "Shape byte count overflow for tensor '{name}': {:?}",
+                    entry.shape
+                )
+            })?;
+        let actual_bytes = end - start;
+        if actual_bytes != expected_bytes {
+            return Err(format!(
+                "Shape byte count mismatch for tensor '{name}': shape {:?} ({}) expects {expected_bytes} bytes, got {actual_bytes} bytes",
+                entry.shape,
+                dtype.as_str()
+            ));
+        }
         let abs_offset = header_end
             .checked_add(start)
             .ok_or_else(|| format!("Offset overflow for tensor '{name}'"))?;
-        let byte_len = usize::try_from(end - start)
+        let byte_len = usize::try_from(actual_bytes)
             .map_err(|_| format!("Tensor '{name}' size overflows platform pointer width"))?;
+        if end > start {
+            spans.push((start, end, name.clone()));
+        }
         offsets.push(abs_offset);
         tensors.push(TensorInfo::new(name, dtype, entry.shape, byte_len));
+    }
+    spans.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    for pair in spans.windows(2) {
+        let (prev_start, prev_end, ref prev_name) = pair[0];
+        let (curr_start, curr_end, ref curr_name) = pair[1];
+        if curr_start < prev_end {
+            return Err(format!(
+                "Overlapping data_offsets between tensor '{prev_name}' ([{prev_start}, {prev_end}]) and tensor '{curr_name}' ([{curr_start}, {curr_end}])"
+            ));
+        }
     }
     Ok(ParsedHeader {
         tensors,
