@@ -693,6 +693,62 @@ pub struct RetrievalEvalReport {
     pub failing_variants: Vec<EvalVariant>,
 }
 
+impl RetrievalEvalReport {
+    /// Render the ranked results as a Markdown summary for CI.
+    pub fn markdown(&self) -> String {
+        use std::fmt::Write;
+        let mut out = format!(
+            "## Retrieval evaluation\n\n`evaluation_mode: {}`\n\n",
+            self.evaluation_mode
+        );
+        writeln!(
+            out,
+            "| Variant | {} | Mean rank displacement |",
+            self.metric_label
+        )
+        .unwrap();
+        out.push_str("| --- | ---: | ---: |\n");
+        for v in &self.variants {
+            writeln!(
+                out,
+                "| `{}` | {:.4} | {:.4} |",
+                v.variant, v.recall_at_k, v.mean_rank_displacement
+            )
+            .unwrap();
+        }
+        for v in &self.variants {
+            writeln!(
+                out,
+                "\n### Worst {} changed queries for `{}`\n",
+                v.worst_queries.len(),
+                v.variant
+            )
+            .unwrap();
+            for q in &v.worst_queries {
+                // Keep user text on one line and escape Markdown punctuation.
+                let mut query = String::new();
+                for c in q.query.chars() {
+                    if c.is_ascii_punctuation() {
+                        query.push('\\');
+                    }
+                    query.push(if c.is_control() { ' ' } else { c });
+                }
+                writeln!(
+                    out,
+                    "* q{}: {} ({} {:.4}, mean rank displacement {:.4})",
+                    q.query_index,
+                    query,
+                    self.metric_label,
+                    q.recall_at_k,
+                    q.mean_rank_displacement
+                )
+                .unwrap();
+            }
+        }
+        out
+    }
+}
+
 /// Read all non-empty trimmed lines from a UTF-8 text file.
 pub fn read_non_empty_lines(path: &Path, label: &str) -> Result<Vec<String>, String> {
     let raw = std::fs::read_to_string(path)

@@ -283,6 +283,9 @@ enum Commands {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
+        /// Print a Markdown summary for CI reports.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
     },
 }
 
@@ -1342,6 +1345,7 @@ fn main() {
             batch_size,
             int4_clip_search,
             json,
+            markdown,
         } => {
             #[cfg(not(feature = "eval"))]
             {
@@ -1355,6 +1359,7 @@ fn main() {
                     batch_size,
                     int4_clip_search,
                     json,
+                    markdown,
                 );
                 eprintln!(
                     "Error: `crushml eval` requires the optional `eval` feature. Rebuild with `cargo build --features eval` or run `cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT>`."
@@ -1432,6 +1437,8 @@ fn main() {
                         "{}",
                         serde_json::to_string_pretty(&report).expect("serialize eval report")
                     );
+                } else if markdown {
+                    print!("{}", report.markdown());
                 } else {
                     print_eval_text(&report);
                 }

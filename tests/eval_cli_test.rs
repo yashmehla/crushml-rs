@@ -19,6 +19,26 @@ fn crushml_bin() -> &'static str {
     env!("CARGO_BIN_EXE_crushml")
 }
 
+#[test]
+fn eval_rejects_two_output_formats() {
+    let out = Command::new(crushml_bin())
+        .args([
+            "eval",
+            "model",
+            "--corpus",
+            "c",
+            "--queries",
+            "q",
+            "--json",
+            "--markdown",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("--json") && error.contains("--markdown"));
+}
+
 #[cfg(not(feature = "eval"))]
 #[test]
 fn eval_subcommand_exits_nonzero_with_actionable_message_without_feature() {
@@ -648,6 +668,32 @@ bert recall
         );
         let report: RetrievalEvalReport =
             serde_json::from_slice(&out.stdout).expect("JSON still emitted on threshold failure");
+        let markdown = Command::new(crushml_bin())
+            .args([
+                "eval",
+                dir.to_str().unwrap(),
+                "--corpus",
+                corpus_path.to_str().unwrap(),
+                "--queries",
+                queries_path.to_str().unwrap(),
+                "--variant",
+                "int8_tensor",
+                "--min-recall",
+                "0.99",
+                "--markdown",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(markdown.status.code(), Some(1));
+        let text = String::from_utf8(markdown.stdout).unwrap();
+        assert!(text.contains("evaluation_mode: dequantized_f32_weights"));
+        assert!(text.contains(&report.metric_label));
+        assert!(text.contains("Mean rank displacement"));
+        assert!(text.contains("Worst 5 changed queries"));
+        assert_eq!(text.matches("* q").count(), 5);
+        for q in &report.variants[0].worst_queries {
+            assert!(text.contains(&format!("* q{}:", q.query_index)));
+        }
         assert!(!report.passed);
         assert_eq!(report.failing_variants, vec![EvalVariant::Int8Tensor]);
         assert!(

@@ -500,7 +500,7 @@ To evaluate BERT-style embedding models (such as `sentence-transformers/all-Mini
 
 ```bash
 cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT> \
-  [--variant <NAME>] [--min-recall <0.0..=1.0>] [--pooling mean|cls] [--batch-size <N>] [--json]
+  [--variant <NAME>] [--min-recall <0.0..=1.0>] [--pooling mean|cls] [--batch-size <N>] [--json | --markdown]
 ```
 
 | Option | Default | Description |
@@ -509,6 +509,7 @@ cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <Q
 | `--corpus <CORPUS_TXT>` | — | UTF-8 text file with one corpus document per non-empty line. |
 | `--queries <QUERIES_TXT>` | — | UTF-8 text file with one query per non-empty line. |
 | `--variant <NAME>` | all quantized variants | Evaluate a single variant (`fp32_baseline`, `fp16`, `int8_tensor`, `int8_channel`, `int4_packed`) instead of all four quantized variants. |
+| `--markdown` | off | Print a Markdown table and up to five worst queries per variant. Cannot be combined with `--json`. |
 | `--min-recall <0.0..=1.0>` | none | Fail with exit code `1` if any evaluated variant falls below this `recall@k` threshold (`k = min(10, corpus.len())`). |
 | `--pooling <mean\|cls>` | `mean` | Token pooling strategy (masked mean pooling or CLS token pooling). |
 | `--batch-size <N>` | all texts | Maximum texts per forward pass, at least 1. Corpus and queries are batched separately in their original order. |
