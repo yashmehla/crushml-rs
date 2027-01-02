@@ -2,8 +2,8 @@
 
 # crushml (Rust)
 
-**Blazing-fast, zero-Python ML model quantizer, `.safetensors` compressor & edge/browser bundler.**  
-Sweep `FP32` → `FP16` → `INT8` (per-tensor & per-channel) → packed `INT4` in parallel with `rayon`, inspect cosine fidelity & latency, and launch a single-binary local studio.
+**Blazing-fast, zero-Python ML model quantizer, `.safetensors` compressor & starter inference snippet generator.**  
+Sweep `FP32` → `FP16` → `INT8` (per-tensor & per-channel) → packed `INT4` in parallel with `rayon`, inspect cosine fidelity & dequantization latency, generate starter `infer.rs` / `infer.ts` (expecting a separately exported ONNX model) / `infer.py` loaders, and launch a single-binary local studio.
 
 [![CI](https://github.com/yashmehla/crushml-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/yashmehla/crushml-rs/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/crushml.svg)](https://crates.io/crates/crushml)
@@ -26,8 +26,8 @@ Sweep `FP32` → `FP16` → `INT8` (per-tensor & per-channel) → packed `INT4` 
 ## Why `crushml` in Rust?
 
 - **Zero Python / C++ Runtime Bloat:** Compiles to a single ~2–4 MB native binary with an embedded `.safetensors` parser/writer, quantization engine, and HTTP studio UI.
-- **5 Precisions in One Sweep:** Evaluates `FP32`, IEEE 754 `FP16`, symmetric `INT8` (per-tensor & per-channel), and **packed 4-bit `INT4`** (2 weights per byte, ~8× compression).
-- **Parallel Execution (`rayon`):** Decodes and quantizes tensor graphs across all CPU cores with reconstruction cosine similarity, max absolute error, prediction flips, and `p50`/`p95` inference latency.
+- **5 Precisions in One Sweep:** Evaluates `FP32`, IEEE 754 `FP16`, symmetric `INT8` (per-tensor & per-channel), and **packed 4-bit `INT4`** (2 weights per byte, up to ~8× theoretical weight compression; **6.39×** measured end-to-end on `all-MiniLM-L6-v2`).
+- **Parallel Execution (`rayon`):** Decodes and quantizes tensor graphs across all CPU cores with reconstruction cosine similarity, max absolute error, prediction flips, and `p50`/`p95` dequantization latency.
 - **Library + CLI + Local Studio:** Use it directly as a Rust crate (`crushml::run_crush`) or launch the interactive Pareto Frontier web studio (`--ui`).
 - **Companion Python Package:** Looking for PyTorch / ONNX Runtime / scikit-learn support? Check out [`yashmehla/crushml`](https://github.com/yashmehla/crushml).
 
@@ -68,6 +68,8 @@ Tested on [`all-MiniLM-L6-v2/model.safetensors`](https://huggingface.co/sentence
 | **`int4_packed`** | `I4_PACKED` | **13,889.26** | **84.3%** | 0.995167 | **12.30** |
 
 > `int4_packed` shrinks `all-MiniLM-L6-v2` **6.39x** (`88.7 MB` -> `13.9 MB`), while `int8_channel` cuts size by **74.7%** at **0.999962** cosine similarity.
+>
+> **Format note:** `I4_PACKED` is a custom dtype storing two signed 4-bit nibbles per `U8` byte alongside `.scale` tensors (not decoded natively by standard `safetensors` loaders without unpacking). GGUF export (`--format gguf`) currently produces tensor containers without full inference metadata.
 
 ---
 
