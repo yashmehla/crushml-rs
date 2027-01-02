@@ -10,6 +10,7 @@
 //! Start with [`safetensors`] to prepare model weights and [`quantize`] to measure
 //! how closely the compressed values reproduce them.
 
+mod atomic_file;
 pub mod codegen;
 pub mod dequant;
 pub mod diff;

@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
-use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use crate::atomic_file::AtomicFile;
 use crate::gguf_quant::{
     quantize_q4_0, quantize_q4_1, quantize_q5_0, quantize_q8_0, quantize_q8_1,
 };
@@ -206,14 +206,17 @@ fn encode_data(layout: &TensorLayout, raw: &[u8]) -> Result<Vec<u8>, String> {
 /// The header goes first, so every tensor is declared up front; the data then
 /// has to arrive in the same order. The bytes are the same as from [`write_gguf`].
 pub struct GgufWriter {
-    out: BufWriter<File>,
+    out: BufWriter<AtomicFile>,
     path: PathBuf,
     layouts: std::vec::IntoIter<TensorLayout>,
     written: u64,
 }
 
 impl GgufWriter {
-    /// Check every tensor, then create the file and write its header.
+    /// Check every tensor, then start the file and write its header.
+    ///
+    /// It replaces `path` if that exists, but only once [`GgufWriter::finish`] succeeds.
+    /// Before that it has a temporary name, and dropping the writer deletes it.
     pub fn create(
         path: &Path,
         tensors: &[TensorInfo],
@@ -223,7 +226,7 @@ impl GgufWriter {
         let header = encode_header(&layouts)?;
 
         let fail = |error: std::io::Error| format!("Failed to write {}: {error}", path.display());
-        let mut out = BufWriter::new(File::create(path).map_err(fail)?);
+        let mut out = BufWriter::new(AtomicFile::create(path).map_err(fail)?);
         out.write_all(&header).map_err(fail)?;
 
         Ok(Self {
@@ -260,7 +263,7 @@ impl GgufWriter {
         })
     }
 
-    /// Flush the file and return its size in bytes.
+    /// Complete the file, move it into place and return its size in bytes.
     pub fn finish(mut self) -> Result<u64, String> {
         if let Some(missing) = self.layouts.next() {
             return Err(format!(
@@ -270,7 +273,9 @@ impl GgufWriter {
             ));
         }
         self.out
-            .flush()
+            .into_inner()
+            .map_err(|error| error.into_error())
+            .and_then(AtomicFile::persist)
             .map_err(|error| format!("Failed to write {}: {error}", self.path.display()))?;
         Ok(self.written)
     }
@@ -302,7 +307,11 @@ pub fn write_gguf(
 ) -> Result<u64, String> {
     let bytes = encode_gguf(tensors, quantization)?;
 
-    fs::write(path, &bytes)
+    AtomicFile::create(path)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.persist()
+        })
         .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
 
     Ok(bytes.len() as u64)

@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::atomic_file::AtomicFile;
 use crate::codegen::{
     generate_onnx_rust_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
     generate_ts_web_snippet,
@@ -745,13 +746,14 @@ fn create_run_dir(output_dir: &Path) -> Result<(String, PathBuf), String> {
 }
 
 /// Write a new output without overwriting an existing file.
+///
+/// The file appears only once it is complete, so an error leaves nothing behind.
 pub fn write_new_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    file.write_all(contents.as_ref())
+    AtomicFile::create_new(path)
+        .and_then(|mut file| {
+            file.write_all(contents.as_ref())?;
+            file.persist()
+        })
         .map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
@@ -762,7 +764,7 @@ pub fn write_new_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), Str
 /// Tensors are loaded one at a time, and non-floating-point tensors are copied unchanged.
 ///
 /// Returns the output size in bytes. Fails if `output` already exists, so the input
-/// cannot be overwritten. An output that could not be completed is removed.
+/// cannot be overwritten. `output` appears only once it is complete.
 pub fn quantize_checkpoint(input: &Path, precision: &str, output: &Path) -> Result<u64, String> {
     let variant = (FP16..VARIANTS.len())
         .find(|&v| VARIANTS[v].0 == precision)
@@ -789,12 +791,7 @@ pub fn quantize_checkpoint(input: &Path, precision: &str, output: &Path) -> Resu
         &[],
     )?;
     let writer = SafetensorsWriter::create_new(output, &declared, Some(metadata))?;
-    let result = write_quantized(&mut reader, writer, variant, &floats, &passthrough);
-    if result.is_err() {
-        // `create_new` succeeded, so this file is ours.
-        let _ = fs::remove_file(output);
-    }
-    result
+    write_quantized(&mut reader, writer, variant, &floats, &passthrough)
 }
 
 fn write_quantized(

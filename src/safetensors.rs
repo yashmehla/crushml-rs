@@ -12,13 +12,15 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use half::{bf16, f16};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
+
+use crate::atomic_file::AtomicFile;
 
 /// Supported safetensors element data types.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -850,45 +852,44 @@ pub fn read_safetensors_with_metadata(path: &Path) -> Result<SafetensorsFile, St
 /// Writes a `.safetensors` file one tensor at a time.
 ///
 /// The header goes first, so every tensor is declared up front; the data then
-/// has to arrive in the same order.
+/// has to arrive in the same order. The file appears under its name once
+/// [`SafetensorsWriter::finish`] succeeds. Before that it has a temporary name, and
+/// dropping the writer deletes it.
 pub struct SafetensorsWriter {
-    out: BufWriter<File>,
+    out: BufWriter<AtomicFile>,
     path: PathBuf,
     size: u64,
     written: u64,
 }
 
 impl SafetensorsWriter {
+    /// Start a file that replaces `path` if it exists.
     pub fn create(
         path: &Path,
         tensors: &[TensorInfo],
         metadata: Option<BTreeMap<String, String>>,
     ) -> Result<Self, String> {
         let fail = |e: std::io::Error| format!("Failed to write {}: {e}", path.display());
-        let file = File::create(path).map_err(fail)?;
+        let file = AtomicFile::create(path).map_err(fail)?;
         Self::create_with_file(file, path, tensors, metadata)
     }
 
-    /// Atomically create a new `.safetensors` file, failing if `path` already exists.
+    /// Start a new `.safetensors` file, failing if `path` already exists.
     ///
-    /// Uses `OpenOptions::create_new(true)` so existing files (including hard links and
-    /// symlinks) cannot be truncated or overwritten via check-then-open races.
+    /// A file that appears at `path` before [`SafetensorsWriter::finish`] is not
+    /// overwritten either: then `finish` fails.
     pub(crate) fn create_new(
         path: &Path,
         tensors: &[TensorInfo],
         metadata: Option<BTreeMap<String, String>>,
     ) -> Result<Self, String> {
         let fail = |e: std::io::Error| format!("Failed to write {}: {e}", path.display());
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(fail)?;
+        let file = AtomicFile::create_new(path).map_err(fail)?;
         Self::create_with_file(file, path, tensors, metadata)
     }
 
     fn create_with_file(
-        file: File,
+        file: AtomicFile,
         path: &Path,
         tensors: &[TensorInfo],
         metadata: Option<BTreeMap<String, String>>,
@@ -943,11 +944,8 @@ impl SafetensorsWriter {
             .map_err(|e| format!("Failed to write {}: {e}", self.path.display()))
     }
 
-    /// Flush the file and return its size in bytes.
-    pub fn finish(mut self) -> Result<u64, String> {
-        self.out
-            .flush()
-            .map_err(|e| format!("Failed to write {}: {e}", self.path.display()))?;
+    /// Complete the file, move it into place and return its size in bytes.
+    pub fn finish(self) -> Result<u64, String> {
         if self.written != self.size {
             return Err(format!(
                 "Failed to write {}: {} bytes written, {} declared",
@@ -956,6 +954,11 @@ impl SafetensorsWriter {
                 self.size
             ));
         }
+        self.out
+            .into_inner()
+            .map_err(|e| e.into_error())
+            .and_then(AtomicFile::persist)
+            .map_err(|e| format!("Failed to write {}: {e}", self.path.display()))?;
         Ok(self.size)
     }
 }
