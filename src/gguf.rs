@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use crate::gguf_quant::{
     quantize_q4_0, quantize_q4_1, quantize_q5_0, quantize_q8_0, quantize_q8_1,
 };
-use crate::safetensors::{DType, TensorData};
+use crate::gguf_reader::{GgufTensor, GgufType, BLOCK_LEN};
+use crate::safetensors::{decode_f32, TensorData, TensorInfo};
 
 const ALIGNMENT: usize = 32;
 
@@ -20,11 +22,14 @@ pub enum GgufQuantization {
     Q8_1,
 }
 
-struct EncodedTensor {
-    name: String,
-    shape: Vec<usize>,
-    type_id: u32,
-    data: Vec<u8>,
+/// Everything the header says about a tensor, worked out without reading its data.
+struct TensorLayout {
+    info: TensorInfo,
+    stored: GgufType,
+    /// Start of the data, counted from the beginning of the tensor data section.
+    offset: usize,
+    /// Size of the stored data, without padding.
+    size: usize,
 }
 
 fn align(value: usize) -> Result<usize, String> {
@@ -53,129 +58,243 @@ fn write_metadata_u32(out: &mut Vec<u8>, key: &str, value: u32) {
     write_u32(out, value);
 }
 
-fn encode_tensor(
-    tensor: &TensorData,
+/// Check a tensor and decide how it is stored: its type and size in bytes.
+fn stored_type(
+    info: &TensorInfo,
     quantization: GgufQuantization,
-) -> Result<EncodedTensor, String> {
-    if tensor.name.is_empty() || tensor.name.contains('\0') || tensor.name.len() > 63 {
-        return Err(format!("Invalid GGUF tensor name: {}", tensor.name));
+) -> Result<(GgufType, usize), String> {
+    if info.name.is_empty() || info.name.contains('\0') || info.name.len() > 63 {
+        return Err(format!("Invalid GGUF tensor name: {}", info.name));
     }
 
-    if tensor.shape.is_empty() || tensor.shape.len() > 4 || tensor.shape.contains(&0) {
-        return Err(format!("Unsupported tensor shape: {}", tensor.name));
+    if info.shape.is_empty() || info.shape.len() > 4 || info.shape.contains(&0) {
+        return Err(format!("Unsupported tensor shape: {}", info.name));
     }
 
-    let elements = tensor
+    let elements = info
         .shape
         .iter()
         .try_fold(1usize, |count, &dimension| count.checked_mul(dimension))
-        .ok_or_else(|| format!("Tensor size overflow: {}", tensor.name))?;
+        .ok_or_else(|| format!("Tensor size overflow: {}", info.name))?;
 
-    let (original_type, element_size) = match tensor.dtype {
-        DType::F32 => (0, 4),
-        DType::F16 => (1, 2),
-        DType::BF16 => (30, 2),
-        DType::F64 => (28, 8),
-        DType::I8 => (24, 1),
-        DType::I16 => (25, 2),
-        DType::I32 => (26, 4),
-        DType::I64 => (27, 8),
-        _ => {
-            return Err(format!(
-                "Unsupported GGUF data type for tensor '{}': {:?}",
-                tensor.name, tensor.dtype
-            ));
-        }
-    };
-
-    if elements.checked_mul(element_size) != Some(tensor.raw.len()) {
-        return Err(format!("Invalid tensor byte length: {}", tensor.name));
+    let plain = GgufType::Plain(info.dtype.clone());
+    if plain.id().is_none() {
+        return Err(format!(
+            "Unsupported GGUF data type for tensor '{}': {:?}",
+            info.name, info.dtype
+        ));
     }
 
-    let row_size = tensor.shape[tensor.shape.len() - 1];
+    if elements.checked_mul(info.dtype.size_bytes()) != Some(info.byte_len) {
+        return Err(format!("Invalid tensor byte length: {}", info.name));
+    }
 
-    let eligible = tensor.dtype.is_float() && tensor.shape.len() >= 2 && row_size % 32 == 0;
+    let row_size = info.shape[info.shape.len() - 1];
+    if !info.dtype.is_float() || info.shape.len() < 2 || row_size % BLOCK_LEN != 0 {
+        return Ok((plain, info.byte_len));
+    }
 
-    let (type_id, data) = if eligible {
-        let weights = tensor.to_f32()?;
-
-        match quantization {
-            GgufQuantization::Q4_0 => (2, quantize_q4_0(&weights)?),
-            GgufQuantization::Q4_1 => (3, quantize_q4_1(&weights)?),
-            GgufQuantization::Q5_0 => (6, quantize_q5_0(&weights)?),
-            GgufQuantization::Q8_0 => (8, quantize_q8_0(&weights)?),
-            GgufQuantization::Q8_1 => (9, quantize_q8_1(&weights)?),
-        }
-    } else {
-        (original_type, tensor.raw.clone())
+    let stored = match quantization {
+        GgufQuantization::Q4_0 => GgufType::Q4_0,
+        GgufQuantization::Q4_1 => GgufType::Q4_1,
+        GgufQuantization::Q5_0 => GgufType::Q5_0,
+        GgufQuantization::Q8_0 => GgufType::Q8_0,
+        GgufQuantization::Q8_1 => GgufType::Q8_1,
     };
-
-    Ok(EncodedTensor {
-        name: tensor.name.clone(),
-        shape: tensor.shape.clone(),
-        type_id,
-        data,
-    })
+    let (block_len, block_bytes) = stored.block();
+    Ok((stored, elements / block_len * block_bytes))
 }
 
-fn encode_gguf(tensors: &[TensorData], quantization: GgufQuantization) -> Result<Vec<u8>, String> {
+/// Lay out the tensors one after the other, each starting at an aligned offset.
+fn plan_tensors(
+    tensors: &[TensorInfo],
+    quantization: GgufQuantization,
+) -> Result<Vec<TensorLayout>, String> {
     if tensors.is_empty() {
         return Err("Cannot export an empty tensor list".into());
     }
 
     let mut names = BTreeSet::new();
-    let mut encoded = Vec::with_capacity(tensors.len());
+    let mut layouts = Vec::with_capacity(tensors.len());
+    let mut offset = 0usize;
 
-    for tensor in tensors {
-        if !names.insert(tensor.name.as_str()) {
-            return Err(format!("Duplicate tensor name: {}", tensor.name));
+    for info in tensors {
+        if !names.insert(info.name.as_str()) {
+            return Err(format!("Duplicate tensor name: {}", info.name));
         }
 
-        encoded.push(encode_tensor(tensor, quantization)?);
+        let (stored, size) = stored_type(info, quantization)?;
+        layouts.push(TensorLayout {
+            info: info.clone(),
+            stored,
+            offset,
+            size,
+        });
+        offset = align(
+            offset
+                .checked_add(size)
+                .ok_or_else(|| "GGUF offset overflow".to_string())?,
+        )?;
     }
 
+    Ok(layouts)
+}
+
+/// The header and tensor descriptors, padded to where the tensor data starts.
+fn encode_header(layouts: &[TensorLayout]) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
 
     output.extend_from_slice(b"GGUF");
     write_u32(&mut output, 3);
-    write_u64(&mut output, encoded.len() as u64);
+    write_u64(&mut output, layouts.len() as u64);
     write_u64(&mut output, 2);
 
     write_metadata_u32(&mut output, "general.alignment", 32);
     write_metadata_u32(&mut output, "general.quantization_version", 2);
 
-    let mut offset = 0usize;
-
-    for tensor in &encoded {
-        write_string(&mut output, &tensor.name);
-        write_u32(&mut output, tensor.shape.len() as u32);
+    for layout in layouts {
+        let info = &layout.info;
+        let type_id = layout
+            .stored
+            .id()
+            .ok_or_else(|| format!("Unsupported GGUF data type for tensor '{}'", info.name))?;
+        write_string(&mut output, &info.name);
+        write_u32(&mut output, info.shape.len() as u32);
 
         // GGML stores the fastest-changing dimension first.
-        for &dimension in tensor.shape.iter().rev() {
+        for &dimension in info.shape.iter().rev() {
             write_u64(&mut output, dimension as u64);
         }
 
-        write_u32(&mut output, tensor.type_id);
-        write_u64(&mut output, offset as u64);
-
-        offset = align(
-            offset
-                .checked_add(tensor.data.len())
-                .ok_or_else(|| "GGUF offset overflow".to_string())?,
-        )?;
+        write_u32(&mut output, type_id);
+        write_u64(&mut output, layout.offset as u64);
     }
 
     output.resize(align(output.len())?, 0);
+    Ok(output)
+}
 
-    for tensor in encoded {
-        output.extend_from_slice(&tensor.data);
+/// Convert the data of one tensor to the type chosen in its layout.
+fn encode_data(layout: &TensorLayout, raw: &[u8]) -> Result<Vec<u8>, String> {
+    let info = &layout.info;
+    if raw.len() != info.byte_len {
+        return Err(format!("Invalid tensor byte length: {}", info.name));
+    }
+
+    let quantize = match layout.stored {
+        GgufType::Q4_0 => quantize_q4_0,
+        GgufType::Q4_1 => quantize_q4_1,
+        GgufType::Q5_0 => quantize_q5_0,
+        GgufType::Q8_0 => quantize_q8_0,
+        GgufType::Q8_1 => quantize_q8_1,
+        GgufType::Plain(_) => return Ok(raw.to_vec()),
+    };
+    let data = quantize(&decode_f32(&info.dtype, &info.name, raw)?)?;
+    if data.len() != layout.size {
+        return Err(format!(
+            "Tensor '{}' takes {} bytes, but the header declares {}",
+            info.name,
+            data.len(),
+            layout.size
+        ));
+    }
+    Ok(data)
+}
+
+/// Writes a `.gguf` file one tensor at a time.
+///
+/// The header goes first, so every tensor is declared up front; the data then
+/// has to arrive in the same order. The bytes are the same as from [`write_gguf`].
+pub struct GgufWriter {
+    out: BufWriter<File>,
+    path: PathBuf,
+    layouts: std::vec::IntoIter<TensorLayout>,
+    written: u64,
+}
+
+impl GgufWriter {
+    /// Check every tensor, then create the file and write its header.
+    pub fn create(
+        path: &Path,
+        tensors: &[TensorInfo],
+        quantization: GgufQuantization,
+    ) -> Result<Self, String> {
+        let layouts = plan_tensors(tensors, quantization)?;
+        let header = encode_header(&layouts)?;
+
+        let fail = |error: std::io::Error| format!("Failed to write {}: {error}", path.display());
+        let mut out = BufWriter::new(File::create(path).map_err(fail)?);
+        out.write_all(&header).map_err(fail)?;
+
+        Ok(Self {
+            out,
+            path: path.to_path_buf(),
+            layouts: layouts.into_iter(),
+            written: header.len() as u64,
+        })
+    }
+
+    /// Append the next declared tensor, given its original data, and return it as stored.
+    pub fn push(&mut self, raw: &[u8]) -> Result<GgufTensor, String> {
+        let layout = self.layouts.next().ok_or_else(|| {
+            format!(
+                "Failed to write {}: more tensors than declared",
+                self.path.display()
+            )
+        })?;
+        let data = encode_data(&layout, raw)?;
+        let padding = align(data.len())? - data.len();
+
+        self.out
+            .write_all(&data)
+            .and_then(|_| self.out.write_all(&[0; ALIGNMENT][..padding]))
+            .map_err(|error| format!("Failed to write {}: {error}", self.path.display()))?;
+        self.written += (data.len() + padding) as u64;
+
+        Ok(GgufTensor {
+            name: layout.info.name,
+            dtype: layout.stored,
+            shape: layout.info.shape,
+            offset: layout.offset as u64,
+            raw: data,
+        })
+    }
+
+    /// Flush the file and return its size in bytes.
+    pub fn finish(mut self) -> Result<u64, String> {
+        if let Some(missing) = self.layouts.next() {
+            return Err(format!(
+                "Failed to write {}: no data for tensor '{}'",
+                self.path.display(),
+                missing.info.name
+            ));
+        }
+        self.out
+            .flush()
+            .map_err(|error| format!("Failed to write {}: {error}", self.path.display()))?;
+        Ok(self.written)
+    }
+}
+
+fn encode_gguf(tensors: &[TensorData], quantization: GgufQuantization) -> Result<Vec<u8>, String> {
+    let infos: Vec<TensorInfo> = tensors
+        .iter()
+        .map(|t| TensorInfo::new(&t.name, t.dtype.clone(), t.shape.clone(), t.raw.len()))
+        .collect();
+    let layouts = plan_tensors(&infos, quantization)?;
+    let mut output = encode_header(&layouts)?;
+
+    for (layout, tensor) in layouts.iter().zip(tensors) {
+        output.extend_from_slice(&encode_data(layout, &tensor.raw)?);
         output.resize(align(output.len())?, 0);
     }
 
     Ok(output)
 }
 
-/// Export a generic GGUF v3 tensor container.
+/// Export a generic GGUF v3 tensor container from tensors held in memory.
+///
+/// [`GgufWriter`] writes the same file one tensor at a time.
 pub fn write_gguf(
     path: &Path,
     tensors: &[TensorData],
@@ -192,6 +311,21 @@ pub fn write_gguf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_tensor(
+        tensor: &TensorData,
+        quantization: GgufQuantization,
+    ) -> Result<(u32, Vec<u8>), String> {
+        let info = TensorInfo::new(
+            &tensor.name,
+            tensor.dtype.clone(),
+            tensor.shape.clone(),
+            tensor.raw.len(),
+        );
+        let layout = plan_tensors(&[info], quantization)?.remove(0);
+        let type_id = layout.stored.id().ok_or("no type id")?;
+        Ok((type_id, encode_data(&layout, &tensor.raw)?))
+    }
 
     #[test]
     fn gguf_header() {
@@ -215,16 +349,16 @@ mod tests {
         let q8 = encode_tensor(&tensor, GgufQuantization::Q8_0).unwrap();
         let q8_1 = encode_tensor(&tensor, GgufQuantization::Q8_1).unwrap();
 
-        assert_eq!(q4.type_id, 2);
-        assert_eq!(q4.data.len(), 36);
-        assert_eq!(q4_1.type_id, 3);
-        assert_eq!(q4_1.data.len(), 40);
-        assert_eq!(q5.type_id, 6);
-        assert_eq!(q5.data.len(), 44);
-        assert_eq!(q8.type_id, 8);
-        assert_eq!(q8.data.len(), 68);
-        assert_eq!(q8_1.type_id, 9);
-        assert_eq!(q8_1.data.len(), 72);
+        assert_eq!(q4.0, 2);
+        assert_eq!(q4.1.len(), 36);
+        assert_eq!(q4_1.0, 3);
+        assert_eq!(q4_1.1.len(), 40);
+        assert_eq!(q5.0, 6);
+        assert_eq!(q5.1.len(), 44);
+        assert_eq!(q8.0, 8);
+        assert_eq!(q8.1.len(), 68);
+        assert_eq!(q8_1.0, 9);
+        assert_eq!(q8_1.1.len(), 72);
     }
 
     #[test]
@@ -254,9 +388,7 @@ mod tests {
         ] {
             let exported = encode_tensor(&tensor, quantization).unwrap();
 
-            assert_eq!(exported.type_id, 0);
-            assert_eq!(exported.data, tensor.raw);
-            assert_eq!(exported.shape, tensor.shape);
+            assert_eq!(exported, (0, tensor.raw.clone()));
         }
     }
 

@@ -89,8 +89,28 @@ impl GgufType {
         })
     }
 
+    /// The type ID in the file, or `None` if GGUF has no such type.
+    pub(crate) fn id(&self) -> Option<u32> {
+        Some(match self {
+            Self::Plain(DType::F32) => 0,
+            Self::Plain(DType::F16) => 1,
+            Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
+            Self::Q5_0 => 6,
+            Self::Q8_0 => 8,
+            Self::Q8_1 => 9,
+            Self::Plain(DType::I8) => 24,
+            Self::Plain(DType::I16) => 25,
+            Self::Plain(DType::I32) => 26,
+            Self::Plain(DType::I64) => 27,
+            Self::Plain(DType::F64) => 28,
+            Self::Plain(DType::BF16) => 30,
+            Self::Plain(_) => return None,
+        })
+    }
+
     /// Values and bytes in the smallest unit of this type.
-    fn block(&self) -> (usize, usize) {
+    pub(crate) fn block(&self) -> (usize, usize) {
         match self {
             Self::Q4_0 => (BLOCK_LEN, Q4_0_BLOCK_BYTES),
             Self::Q4_1 => (BLOCK_LEN, Q4_1_BLOCK_BYTES),

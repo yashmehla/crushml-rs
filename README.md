@@ -369,6 +369,8 @@ Pass one or more of `q4_0`, `q4_1`, `q5_0`, `q8_0`, and `q8_1` in the order you 
 
 `Q8_1` is an intermediate GGML dot-product format. For fidelity checks, `crushml` reconstructs its elements as `q * d` and reports `cosine_similarity` and `max_abs_diff` for each file.
 
+Tensors are read, converted and written one at a time, so memory use depends on the largest tensor and not on the size of the checkpoint.
+
 SafeTensors remains the default format. GGUF export produces tensor containers, not inference-ready models.
 
 ## Shell completions
