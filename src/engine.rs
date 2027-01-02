@@ -27,6 +27,7 @@ pub struct CrushConfig {
     pub output_dir: PathBuf,
     pub max_cosine_drop: f64,
     pub int4_clip_search: bool,
+    pub skip_1d: bool,
     pub int4_block_size: usize,
     pub demo: bool,
     pub seed: u64,
@@ -39,6 +40,7 @@ impl Default for CrushConfig {
             output_dir: PathBuf::from(".crushml"),
             max_cosine_drop: 0.015,
             int4_clip_search: false,
+            skip_1d: false,
             int4_block_size: INT4_BLOCK_SIZE,
             demo: false,
             seed: 42,
@@ -242,10 +244,17 @@ fn variant_header(
     passthrough: &[usize],
     mut metadata: BTreeMap<String, String>,
     int4_block_size: usize,
+    skip_1d: bool,
 ) -> Result<(Vec<TensorInfo>, BTreeMap<String, String>), String> {
     let mut declared: Vec<TensorInfo> = floats
         .iter()
-        .flat_map(|&i| declare_outputs(variant, &infos[i], int4_block_size))
+        .flat_map(|&i| {
+            if skip_1d && variant >= INT8_TENSOR && infos[i].shape.len() <= 1 {
+                vec![infos[i].clone()]
+            } else {
+                declare_outputs(variant, &infos[i], int4_block_size)
+            }
+        })
         .collect();
     declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
     metadata.insert(
@@ -259,6 +268,7 @@ fn variant_header(
     if variant == INT4 {
         let shapes: BTreeMap<String, Vec<usize>> = floats
             .iter()
+            .filter(|&&i| !skip_1d || infos[i].shape.len() > 1)
             .map(|&i| (infos[i].name.clone(), infos[i].shape.clone()))
             .collect();
         metadata.insert(
@@ -681,6 +691,7 @@ pub fn quantize_checkpoint(input: &Path, precision: &str, output: &Path) -> Resu
         &passthrough,
         reader.metadata.clone(),
         INT4_BLOCK_SIZE,
+        false,
     )?;
     let writer = SafetensorsWriter::create_new(output, &declared, Some(metadata))?;
     let result = write_quantized(&mut reader, writer, variant, &floats, &passthrough);
@@ -838,6 +849,7 @@ fn run_crush_with_source(
             &passthrough,
             base_metadata.clone(),
             int4_block_size,
+            config.skip_1d,
         )?;
         writers.push(Some(SafetensorsWriter::create_new(
             path,
@@ -869,13 +881,15 @@ fn run_crush_with_source(
 
     // One tensor at a time: load it, quantize it, write it, then drop it.
     for &index in &floats {
-        let (values, shape, name) = source.with_tensor_bytes(index, |info, raw| {
-            Ok((
-                decode_f32(&info.dtype, &info.name, raw)?,
-                info.shape.clone(),
-                info.name.clone(),
-            ))
-        })?;
+        let (values, shape, name, original_raw) =
+            source.with_tensor_bytes(index, |info, raw| {
+                Ok((
+                    decode_f32(&info.dtype, &info.name, raw)?,
+                    info.shape.clone(),
+                    info.name.clone(),
+                    raw.to_vec(),
+                ))
+            })?;
         let shape = &shape;
         let name = &name;
 
@@ -896,11 +910,23 @@ fn run_crush_with_source(
         for (variant, per_channel) in [(INT8_TENSOR, false), (INT8_CHANNEL, true)] {
             let q = quantize_int8_symmetric(&values, shape, per_channel);
             let raw: Vec<u8> = q.data.iter().map(|&v| v as u8).collect();
+            let skipped = config.skip_1d && shape.len() <= 1;
             if let Some(writer) = writers[variant].as_mut() {
-                writer.push(&raw)?;
-                writer.push(&TensorData::from_f32("", vec![], &q.scales).raw)?;
+                if skipped {
+                    writer.push(&original_raw)?;
+                } else {
+                    writer.push(&raw)?;
+                    writer.push(&TensorData::from_f32("", vec![], &q.scales).raw)?;
+                }
             }
-            int8.push((dequantize_int8(&q, shape), raw));
+            int8.push((
+                if skipped {
+                    values.clone()
+                } else {
+                    dequantize_int8(&q, shape)
+                },
+                if skipped { original_raw.clone() } else { raw },
+            ));
         }
 
         // Packed INT4 (2 weights per byte)
@@ -909,9 +935,14 @@ fn run_crush_with_source(
             int4_block_size,
             config.int4_clip_search,
         );
+        let skip_1d = config.skip_1d && shape.len() <= 1;
         if let Some(writer) = writers[INT4].as_mut() {
-            writer.push(&q4.packed)?;
-            writer.push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;
+            if skip_1d {
+                writer.push(&original_raw)?;
+            } else {
+                writer.push(&q4.packed)?;
+                writer.push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;
+            }
         }
 
         let (int8_channel, int8_channel_raw) = int8.pop().expect("two INT8 variants");
@@ -921,7 +952,11 @@ fn run_crush_with_source(
             dequantize_fp16_bytes(&fp16),
             int8_tensor,
             int8_channel,
-            dequantize_int4_packed(&q4, int4_block_size),
+            if skip_1d {
+                values.clone()
+            } else {
+                dequantize_int4_packed(&q4, int4_block_size)
+            },
         ];
         for (d, r) in drift.iter_mut().zip(recon.iter()) {
             d.add(&values, r);

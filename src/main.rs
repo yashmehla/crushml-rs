@@ -112,6 +112,9 @@ enum Commands {
         /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
         #[arg(long)]
         int4_clip_search: bool,
+        /// Preserve original precision for scalar and 1D tensors.
+        #[arg(long)]
+        skip_1d: bool,
         /// Block size for packed INT4 quantization (power of two >= 8).
         #[arg(long, default_value_t = INT4_BLOCK_SIZE)]
         block_size: usize,
@@ -763,6 +766,7 @@ fn main() {
             gguf_types,
             max_drop,
             int4_clip_search,
+            skip_1d,
             block_size,
             demo,
             threads,
@@ -852,6 +856,7 @@ fn main() {
                 output_dir: output,
                 max_cosine_drop: max_drop,
                 int4_clip_search,
+                skip_1d,
                 int4_block_size: block_size,
                 demo,
                 seed: 42,

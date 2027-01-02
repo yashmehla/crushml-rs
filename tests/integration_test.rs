@@ -3881,3 +3881,46 @@ fn test_results_json_legacy_deserialization_backward_compatible() {
     assert_eq!(parsed.variants[0].sqnr_db, None);
     assert_eq!(parsed.variants[0].rmse, None);
 }
+
+#[test]
+fn skip_1d_preserves_or_improves_int8_and_int4_cosine_similarity() {
+    let normal_dir = TempDir::new("crushml_skip1d_normal");
+    let skip_dir = TempDir::new("crushml_skip1d_enabled");
+
+    let normal = run_crush(&CrushConfig {
+        demo: true,
+        skip_1d: false,
+        output_dir: normal_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let skipped = run_crush(&CrushConfig {
+        demo: true,
+        skip_1d: true,
+        output_dir: skip_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    for variant in ["int8_tensor", "int8_channel", "int4_packed"] {
+        let before = normal
+            .variants
+            .iter()
+            .find(|v| v.variant == variant)
+            .unwrap()
+            .cosine_sim;
+        let after = skipped
+            .variants
+            .iter()
+            .find(|v| v.variant == variant)
+            .unwrap()
+            .cosine_sim;
+
+        println!("{variant}: normal={before:.8}, skip_1d={after:.8}");
+        assert!(
+            after >= before,
+            "{variant}: skip_1d reduced cosine similarity"
+        );
+    }
+}
