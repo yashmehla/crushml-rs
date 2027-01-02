@@ -9,7 +9,7 @@ use crushml::codegen::{
     generate_python_snippet, generate_rust_snippet, generate_ts_bundle_snippet,
 };
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
-use crushml::diff::diff_checkpoints;
+use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{
     format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export,
     validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
@@ -152,6 +152,15 @@ enum Commands {
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
+        /// Fail if any comparable tensor has cosine below this limit (-1 to 1).
+        #[arg(long, value_name = "F64", allow_negative_numbers = true, value_parser = parse_min_cosine)]
+        min_cosine: Option<f64>,
+        /// Fail if any comparable tensor has max absolute difference above this non-negative limit.
+        #[arg(long, value_name = "F64", allow_negative_numbers = true, value_parser = parse_max_abs)]
+        max_abs: Option<f64>,
+        /// Also fail for missing or shape-mismatched tensors.
+        #[arg(long)]
+        strict: bool,
     },
     /// Benchmark FP16, INT8, and INT4 encode/decode throughput (MB/s and median latency).
     Bench {
@@ -199,6 +208,75 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn parse_min_cosine(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| (-1.0..=1.0).contains(value))
+        .ok_or_else(|| "must be a finite number in [-1, 1]".to_owned())
+}
+
+fn parse_max_abs(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or_else(|| "must be a finite, non-negative number".to_owned())
+}
+
+fn diff_check_violations(
+    rows: &[TensorDiff],
+    min_cosine: Option<f64>,
+    max_abs: Option<f64>,
+    strict: bool,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for row in rows {
+        // Missing tensors and shape mismatches are reported by the diff but
+        // only fail the gate when strict mode is enabled.
+        if row.status != "matched" || row.reason == Some("shape mismatch") {
+            if strict {
+                violations.push(format!(
+                    "tensor {:?}: --strict rejected {}",
+                    row.name,
+                    row.reason.unwrap_or(row.status)
+                ));
+            }
+            continue;
+        }
+
+        if let Some(limit) = min_cosine {
+            match row.cosine_similarity {
+                Some(value) if value.is_finite() && value >= limit => {}
+                Some(value) if value.is_finite() => violations.push(format!(
+                    "tensor {:?}: cosine similarity {value} is below --min-cosine {limit}",
+                    row.name
+                )),
+                _ => violations.push(format!(
+                    "tensor {:?}: cannot evaluate --min-cosine {limit} ({})",
+                    row.name,
+                    row.reason.unwrap_or("cosine similarity unavailable")
+                )),
+            }
+        }
+        if let Some(limit) = max_abs {
+            match row.max_abs_diff {
+                Some(value) if value.is_finite() && value <= limit => {}
+                Some(value) if value.is_finite() => violations.push(format!(
+                    "tensor {:?}: max absolute difference {value} exceeds --max-abs {limit}",
+                    row.name
+                )),
+                _ => violations.push(format!(
+                    "tensor {:?}: cannot evaluate --max-abs {limit} ({})",
+                    row.name,
+                    row.reason.unwrap_or("max absolute difference unavailable")
+                )),
+            }
+        }
+    }
+    violations
 }
 
 fn validate_max_drop(max_drop: f64) -> Result<(), String> {
@@ -722,6 +800,9 @@ fn main() {
             baseline,
             candidate,
             json,
+            min_cosine,
+            max_abs,
+            strict,
         } => {
             let rows = diff_checkpoints(&baseline, &candidate).unwrap_or_else(|e| {
                 eprintln!("Error: {e}");
@@ -734,7 +815,7 @@ fn main() {
                     "{:<20} {:<12} {:>12} {:>10} {:>12}  Tensor",
                     "Status", "DType", "Delta(bytes)", "CosineSim", "MaxAbsDiff"
                 );
-                for row in rows {
+                for row in &rows {
                     let dtype = format!(
                         "{} -> {}",
                         row.baseline_dtype.unwrap_or("-"),
@@ -751,6 +832,19 @@ fn main() {
                         max_diff.as_deref().unwrap_or("N/A"),
                         row.name,
                     );
+                }
+            }
+            if min_cosine.is_some() || max_abs.is_some() || strict {
+                let violations = diff_check_violations(&rows, min_cosine, max_abs, strict);
+                if !violations.is_empty() {
+                    eprintln!(
+                        "Error: diff checks failed ({} violation(s)):",
+                        violations.len()
+                    );
+                    for violation in violations {
+                        eprintln!("  {violation}");
+                    }
+                    process::exit(1);
                 }
             }
         }
