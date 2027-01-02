@@ -14,9 +14,10 @@ use crushml::codegen::{
 use crushml::dequant::{dequantize_safetensors_with_options, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::{diff_checkpoints, DiffSummary, TensorDiff};
 use crushml::engine::{
-    format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, parse_keep_fp16,
-    quantize_checkpoint, run_crush, run_crush_mmap, run_gguf_export, run_gguf_export_with_types,
-    validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
+    estimate_sweep_footprint, format_bytes_kb, format_params, is_onnx_path, parse_gguf_types,
+    parse_keep_fp16, quantize_checkpoint, run_crush, run_crush_mmap, run_gguf_export,
+    run_gguf_export_with_types, validate_int4_block_size, CrushConfig, SweepFootprint,
+    INT4_BLOCK_SIZE,
 };
 use crushml::hf::resolve_model_path;
 use crushml::quantize::{
@@ -216,6 +217,12 @@ enum Commands {
         /// Scan all floating-point tensors for NaN/Inf and fail on non-finite values or empty tensors.
         #[arg(long)]
         strict: bool,
+        /// Estimate default sweep file sizes and the largest single tensor buffer from headers only.
+        #[arg(long, conflicts_with = "strict")]
+        estimate: bool,
+        /// INT4 block size for --estimate (power of two >= 8; default: 32).
+        #[arg(long, requires = "estimate")]
+        block_size: Option<usize>,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -377,6 +384,36 @@ fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary, sort: Insp
             );
         }
     }
+}
+
+fn print_inspect_estimate(estimate: &SweepFootprint) {
+    println!();
+    println!(
+        "Default sweep footprint (header-only; INT4 block size {}):",
+        estimate.int4_block_size
+    );
+    println!(
+        "{:<16} {:>14} {:>14} {:>14} {:>16}",
+        "Variant", "Payload (B)", "Scales (B)", "Header (B)", "File bytes"
+    );
+    for v in &estimate.variants {
+        println!(
+            "{:<16} {:>14} {:>14} {:>14} {:>16}",
+            v.variant, v.payload_bytes, v.scale_bytes, v.header_bytes, v.estimated_size_bytes
+        );
+    }
+    println!(
+        "Total new variant files: {} bytes",
+        estimate.estimated_total_output_bytes
+    );
+    println!(
+        "Largest raw input tensor: {} bytes",
+        estimate.largest_input_tensor_bytes
+    );
+    println!(
+        "Largest single streaming tensor buffer: {} bytes (not peak process memory)",
+        estimate.largest_streaming_buffer_bytes
+    );
 }
 
 fn print_inspect_health(health: &CheckpointHealth) {
@@ -1201,6 +1238,8 @@ fn main() {
             sort,
             top,
             strict,
+            estimate,
+            block_size,
             json,
         } => {
             let sort = InspectSort::from(sort);
@@ -1224,6 +1263,31 @@ fn main() {
                     // Preserve the requested report before returning a failed preflight status.
                     let _ = std::io::stdout().flush();
                     process::exit(1);
+                }
+            } else if estimate {
+                let footprint =
+                    estimate_sweep_footprint(&model_path, block_size.unwrap_or(INT4_BLOCK_SIZE))
+                        .unwrap_or_else(|e| {
+                            eprintln!("Error: {e}");
+                            process::exit(1);
+                        });
+                let summary = inspect_safetensors_with_options(&model_path, sort, top)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    });
+                if json {
+                    let mut report =
+                        serde_json::to_value(&summary).expect("serialize inspect summary");
+                    report["estimate"] =
+                        serde_json::to_value(&footprint).expect("serialize footprint");
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).expect("serialize inspect estimate")
+                    );
+                } else {
+                    print_inspect_text(&model_path, &summary, sort);
+                    print_inspect_estimate(&footprint);
                 }
             } else {
                 let summary = inspect_safetensors_with_options(&model_path, sort, top)

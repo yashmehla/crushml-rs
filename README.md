@@ -94,6 +94,8 @@ crushml run model.safetensors --json
 # Header-only checkpoint summary (fast); optional full health preflight
 crushml inspect model.safetensors
 crushml inspect model.safetensors --strict --json
+# Estimate default sweep disk use without reading weight payloads
+crushml inspect model.safetensors --estimate --block-size 32 --json
 
 # Compare checkpoints by tensor name
 crushml diff baseline.safetensors candidate.safetensors
@@ -121,6 +123,23 @@ With `--json`, the ordinary summary fields are preserved and a `health` object
 (`passed`, `nan_count`, `inf_count`, `empty_tensor_count`, `offending_tensors`)
 is added. The full report is printed before exit code 1 for an unhealthy
 checkpoint. Healthy checkpoints return 0. This works across safetensors shards.
+
+Use `inspect --estimate` for a zero-decode preflight of the default safetensors
+sweep (`fp16`, `int8_tensor`, `int8_channel`, `int4_packed`). Only checkpoint
+headers and any shard index are read. `--block-size` selects the INT4 block size
+(default 32; power of two >= 8) and requires `--estimate`. The estimate lists
+exact weight/passthrough payload bytes, generated F32 scale bytes, padded header
+bytes (including the 8-byte prefix), and estimated file bytes for each variant,
+plus their total. It accounts for odd packed INT4 lengths, scalars, empty tensors,
+per-channel scale counts and nonquantized dtypes (including FP8) copied unchanged.
+It assumes no `--skip-1d`/`--keep-fp16` overrides and excludes the existing input
+baseline and auxiliary run reports. The largest streaming buffer is the maximum
+single raw, decoded/reconstructed F32, or declared output tensor buffer (including
+scales), **not** peak process memory or a RAM requirement; multiple buffers,
+activations, allocator overhead and runtime scratch may coexist. `--json` adds an
+`estimate` object to ordinary inspect fields, and `--top`/`--sort` only affect
+the ordinary summary. `--estimate` and `--strict` are mutually exclusive because
+strict reads weight payloads.
 
 `diff` lists each tensor once in name order. The dtype column goes from baseline to
 candidate. The byte delta is candidate payload size minus baseline payload size,
@@ -208,7 +227,7 @@ crushml run model.safetensors --min-sqnr 30
 | `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR] [--overwrite]` | Regenerate loaders for a saved run. Existing files are replaced only with `--overwrite`. |
-| `crushml inspect <MODEL_PATH> [--strict] [--json]` | Summarize checkpoint headers; optionally scan for non-finite values and empty tensors. |
+| `crushml inspect <MODEL_PATH> [--strict \| --estimate] [--json]` | Summarize checkpoint headers; optionally estimate sweep footprint or scan for non-finite values and empty tensors. |
 | `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints or two `.onnx` models tensor by tensor. |
 | `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
 | `crushml dequant <INPUT> -o <OUTPUT> [--strip-metadata]` | Reconstruct F32 weights. Metadata is preserved by default; `--strip-metadata` drops only keys starting with `crushml_`. |
@@ -224,6 +243,8 @@ crushml run model.safetensors --min-sqnr 30
 | run | `--gguf-types <TYPES>` | Select GGUF encodings in output order. Requires `--format gguf`. Defaults to `q4_0,q8_0`. |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
 | run | `--min-sqnr <DB>` | Exit with code 1 if the recommended variant's SQNR is below this many dB (any finite number). N/A passes. Cannot be combined with `--ui` or `--format gguf`. |
+| inspect | `--estimate` | Header-only default-sweep disk and single-buffer footprint estimates; incompatible with `--strict`. |
+| inspect | `--block-size <N>` | INT4 block size for estimates (default 32, power of two >= 8). |
 | inspect | `--strict` | Scan all floating-point weights for NaN/Inf and detect empty tensors; print report then exit 1 if unhealthy. |
 | diff | `--only-changed` | Hide exact matches with the same dtype and size in text or JSON. All rows still participate in threshold checks. |
 | diff | `--summary-only` | Show counts and worst finite metrics instead of tensor rows (text or one JSON object). Counts cover all tensors, even with `--only-changed`; matched tensors not confirmed identical count as changed. Unavailable metrics are `N/A` in text or `null` in JSON. |
