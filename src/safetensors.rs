@@ -123,7 +123,7 @@ impl TensorData {
 
 /// Decode one `F8_E4M3` byte (exponent bias 7). Only `S.1111.111` is NaN, and
 /// there are no infinities, so the largest value is 448.
-fn f8_e4m3_to_f32(byte: u8) -> f32 {
+pub(crate) fn f8_e4m3_to_f32(byte: u8) -> f32 {
     let sign = if byte & 0x80 == 0 { 1.0 } else { -1.0 };
     let exponent = i32::from((byte >> 3) & 0x0f);
     let mantissa = f32::from(byte & 0x07);
@@ -135,7 +135,7 @@ fn f8_e4m3_to_f32(byte: u8) -> f32 {
 }
 
 /// Decode one `F8_E5M2` byte (exponent bias 15), with IEEE 754 infinities and NaN.
-fn f8_e5m2_to_f32(byte: u8) -> f32 {
+pub(crate) fn f8_e5m2_to_f32(byte: u8) -> f32 {
     // E5M2 is the high byte of an F16 with the same exponent layout.
     f16::from_bits(u16::from(byte) << 8).to_f32()
 }

@@ -770,4 +770,45 @@ fast edge
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn eval_int4_clip_search_flag_wires_through_without_changing_defaults() {
+        assert!(!EvalConfig::default().int4_clip_search);
+
+        let dir = temp_dir("int4-clip-search");
+        write_synthetic_bert_dir(&dir, false);
+
+        let corpus = dir.join("corpus.txt");
+        let queries = dir.join("queries.txt");
+        std::fs::write(&corpus, "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(&queries, "alpha\nbeta\n").unwrap();
+
+        let out = Command::new(crushml_bin())
+            .args([
+                "eval",
+                dir.to_str().unwrap(),
+                "--corpus",
+                corpus.to_str().unwrap(),
+                "--queries",
+                queries.to_str().unwrap(),
+                "--variant",
+                "int4_packed",
+                "--int4-clip-search",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "expected success, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: RetrievalEvalReport =
+            serde_json::from_slice(&out.stdout).expect("parse JSON report");
+        assert_eq!(report.evaluation_mode, EVALUATION_MODE);
+        assert_eq!(report.variants.len(), 1);
+        assert_eq!(report.variants[0].variant, EvalVariant::Int4Packed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
