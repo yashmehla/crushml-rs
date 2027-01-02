@@ -11,9 +11,9 @@ use crushml::engine::{
 };
 use crushml::quantize::{
     active_simd_backend, cosine_similarity, dequantize_f8_e4m3, dequantize_f8_e5m2,
-    dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, quantize_f8_e4m3,
-    quantize_f8_e5m2, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse,
-    sqnr_db,
+    dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int4_salience, dequantize_int8,
+    quantize_f8_e4m3, quantize_f8_e5m2, quantize_fp16_bytes, quantize_int4_packed,
+    quantize_int4_salience, quantize_int8_symmetric, rmse, sqnr_db,
 };
 use crushml::safetensors::{
     read_safetensors, read_safetensors_with_metadata, write_safetensors, CheckpointReader, DType,
@@ -5503,4 +5503,151 @@ fn test_cli_quantize_accepts_bf16_and_f16_inputs() {
         );
         assert_all_dequantized_finite(&out_path, dir.path(), &format!("cli_bf16_{prec}"));
     }
+}
+
+#[test]
+fn test_int4_salience_reduces_weighted_error_on_outlier_channels() {
+    let rows = 8usize;
+    let cols = 16usize;
+    let shape = [rows, cols];
+    let block_size = 16usize;
+
+    // Channels 0..2 carry high activation salience with small weights;
+    // channels 14..16 carry low salience with large outlier weights that
+    // dominate unweighted block-wise min/max INT4 scaling.
+    let mut importance = vec![1.0_f32; cols];
+    importance[0] = 50.0;
+    importance[1] = 40.0;
+    importance[14] = 0.2;
+    importance[15] = 0.2;
+
+    let mut weights = vec![0.0_f32; rows * cols];
+    for r in 0..rows {
+        let sign = if r % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let rf = r as f32;
+        weights[r * cols] = sign * (0.11 + rf * 0.015);
+        weights[r * cols + 1] = -sign * (0.09 + rf * 0.012);
+        for c in 2..14 {
+            weights[r * cols + c] = (((r * 7 + c * 3) % 11) as f32 - 5.0) * 0.08;
+        }
+        weights[r * cols + 14] = sign * (5.2 + rf * 0.15);
+        weights[r * cols + 15] = -sign * (4.8 + rf * 0.1);
+    }
+
+    let unweighted_q = quantize_int4_packed(&weights, block_size);
+    let unweighted_recon = dequantize_int4_packed(&unweighted_q, block_size);
+
+    let salience_q = quantize_int4_salience(&weights, &shape, block_size, &importance).unwrap();
+    let salience_recon = dequantize_int4_salience(&salience_q);
+
+    assert_eq!(salience_recon.len(), weights.len());
+    assert!(salience_recon.iter().all(|v| v.is_finite()));
+    assert!(salience_q.channel_scales[0] > salience_q.channel_scales[14]);
+
+    let weighted_mse = |recon: &[f32]| -> f64 {
+        weights
+            .iter()
+            .zip(recon.iter())
+            .enumerate()
+            .map(|(idx, (&w, &r))| {
+                let imp = importance[idx % cols] as f64;
+                let diff = w as f64 - r as f64;
+                imp * imp * diff * diff
+            })
+            .sum()
+    };
+
+    let unweighted_err = weighted_mse(&unweighted_recon);
+    let salience_err = weighted_mse(&salience_recon);
+    assert!(
+        salience_err < unweighted_err * 0.5,
+        "expected salience INT4 weighted MSE ({salience_err}) to be well below unweighted ({unweighted_err})"
+    );
+}
+
+#[test]
+fn test_int4_salience_validation_and_non_finite_handling() {
+    let weights = vec![0.5_f32; 16];
+
+    // Degenerate shapes and mismatched lengths must return Err without panicking.
+    assert!(quantize_int4_salience(&weights, &[], 8, &[1.0]).is_err());
+    assert!(quantize_int4_salience(&[], &[0], 8, &[]).is_err());
+    assert!(quantize_int4_salience(&[], &[0, 4], 8, &[1.0; 4]).is_err());
+    assert!(quantize_int4_salience(&[], &[4, 0], 8, &[]).is_err());
+    assert!(quantize_int4_salience(&weights, &[usize::MAX, 2], 8, &[1.0; 2]).is_err());
+    assert!(quantize_int4_salience(&weights, &[2, 4], 8, &[1.0; 4]).is_err());
+    assert!(quantize_int4_salience(&weights, &[2, 8], 8, &[1.0; 7]).is_err());
+    assert!(quantize_int4_salience(&weights, &[2, 8], 8, &[1.0; 9]).is_err());
+
+    // 1D and 3D valid shapes work cleanly.
+    let q1d = quantize_int4_salience(&weights[..8], &[8], 8, &[1.0; 8]).unwrap();
+    assert_eq!(dequantize_int4_salience(&q1d).len(), 8);
+    let q3d = quantize_int4_salience(&weights, &[2, 2, 4], 8, &[1.0, 4.0, 1.0, 2.0]).unwrap();
+    assert_eq!(dequantize_int4_salience(&q3d).len(), 16);
+
+    // Zero, negative, NaN, and Inf importance values stay finite and safe.
+    let all_invalid = [
+        0.0,
+        -0.0,
+        -3.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -1.0,
+    ];
+    let q_invalid = quantize_int4_salience(&weights, &[2, 8], 8, &all_invalid).unwrap();
+    let r_invalid = dequantize_int4_salience(&q_invalid);
+    assert!(q_invalid.channel_scales.iter().all(|&s| s == 1.0));
+    assert!(r_invalid.iter().all(|v| v.is_finite()));
+
+    let mixed_imp = [
+        100.0,
+        0.0,
+        -5.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.0,
+        2.0,
+    ];
+    let q_mixed = quantize_int4_salience(&weights, &[2, 8], 8, &mixed_imp).unwrap();
+    let r_mixed = dequantize_int4_salience(&q_mixed);
+    assert!(q_mixed
+        .channel_scales
+        .iter()
+        .all(|s| s.is_finite() && *s > 0.0));
+    assert!(r_mixed.iter().all(|v| v.is_finite()));
+
+    // Non-finite weights and all-zero matrices never panic or emit NaN/Inf.
+    let bad_weights = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -0.5,
+        0.25,
+        0.0,
+        f32::MIN,
+    ];
+    let q_bad = quantize_int4_salience(
+        &bad_weights,
+        &[1, 8],
+        8,
+        &[10.0, 1.0, 1.0, 50.0, 2.0, 0.1, 0.0, 5.0],
+    )
+    .unwrap();
+    let r_bad = dequantize_int4_salience(&q_bad);
+    assert!(r_bad.iter().all(|v| v.is_finite()));
+
+    let zeros = vec![0.0_f32; 16];
+    let q_zero = quantize_int4_salience(
+        &zeros,
+        &[2, 8],
+        8,
+        &[10.0, 0.5, 1.0, 2.0, 3.0, 0.1, 4.0, 8.0],
+    )
+    .unwrap();
+    let r_zero = dequantize_int4_salience(&q_zero);
+    assert!(r_zero.iter().all(|&v| v == 0.0));
 }
