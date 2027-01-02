@@ -271,6 +271,9 @@ fn run_rejects_options_that_do_not_apply() {
     cfg.int4_clip_search = true;
     assert!(run_crush(&cfg).is_err());
     cfg.int4_clip_search = false;
+    cfg.keep_fp16 = vec!["head".into()];
+    assert!(run_crush(&cfg).is_err());
+    cfg.keep_fp16.clear();
     assert!(crushml::engine::run_gguf_export(&cfg).is_err());
     // SAFETY: `.onnx` input is rejected before anything is mapped.
     assert!(unsafe { crushml::run_crush_mmap(&cfg) }.is_err());

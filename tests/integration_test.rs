@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crushml::engine::{run_crush, run_crush_mmap, CrushConfig, CrushResult};
+use crushml::dequant::dequantize_safetensors;
+use crushml::engine::{
+    run_crush, run_crush_mmap, CrushConfig, CrushResult, INT4_BLOCK_SIZE, INT4_SHAPES_METADATA_KEY,
+    KEEP_FP16_METADATA_KEY,
+};
 use crushml::quantize::{
     active_simd_backend, cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed,
     dequantize_int8, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse,
@@ -3956,4 +3960,230 @@ fn test_results_json_legacy_deserialization_backward_compatible() {
     assert_eq!(parsed.variants.len(), 1);
     assert_eq!(parsed.variants[0].sqnr_db, None);
     assert_eq!(parsed.variants[0].rmse, None);
+    assert!(parsed.keep_fp16_patterns.is_empty());
+    assert!(parsed.fp16_kept_tensors.is_empty());
+}
+
+#[test]
+fn test_keep_fp16_preserves_matching_layers_in_int8_and_int4() {
+    let dir = TempDir::new("crushml_keep_fp16_mixed");
+    let model_path = dir.path().join("model.safetensors");
+    let tensors = vec![
+        TensorData::from_f32(
+            "layer0.weight",
+            vec![16, 16],
+            &(0..256)
+                .map(|i| ((i as f32) - 128.0) * 0.01)
+                .collect::<Vec<_>>(),
+        ),
+        TensorData::from_f32(
+            "layer0.norm.weight",
+            vec![16],
+            &(0..16).map(|i| 0.5 + (i as f32) * 0.05).collect::<Vec<_>>(),
+        ),
+        TensorData::from_f32(
+            "head.weight",
+            vec![8, 16],
+            &(0..128)
+                .map(|i| ((i as f32) - 64.0) * 0.02)
+                .collect::<Vec<_>>(),
+        ),
+        TensorData::from_f32(
+            "head.bias",
+            vec![8],
+            &(0..8).map(|i| (i as f32) * 0.01).collect::<Vec<_>>(),
+        ),
+        TensorData {
+            name: "vocab.ids".into(),
+            dtype: DType::I64,
+            shape: vec![4],
+            raw: (0_i64..4).flat_map(|v| v.to_le_bytes()).collect(),
+        },
+    ];
+    write_safetensors(&model_path, &tensors, None).unwrap();
+
+    let result = run_crush(&CrushConfig {
+        model_path: Some(model_path),
+        output_dir: dir.path().join("out"),
+        keep_fp16: vec!["Norm".into(), "head".into()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(result.keep_fp16_patterns, vec!["norm", "head"]);
+    assert_eq!(
+        result.fp16_kept_tensors,
+        vec!["head.bias", "head.weight", "layer0.norm.weight"]
+    );
+
+    let fp16_file =
+        read_safetensors_with_metadata(Path::new(&result.variants[1].artifact)).unwrap();
+    let kept_names = ["layer0.norm.weight", "head.weight", "head.bias"];
+
+    for variant_idx in [2, 3, 4] {
+        let file =
+            read_safetensors_with_metadata(Path::new(&result.variants[variant_idx].artifact))
+                .unwrap();
+        assert_eq!(
+            file.metadata
+                .get(KEEP_FP16_METADATA_KEY)
+                .map(String::as_str),
+            Some("norm,head")
+        );
+
+        for name in kept_names {
+            let t = file
+                .tensors
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing kept tensor '{name}' in variant {variant_idx}"));
+            let ref_t = fp16_file.tensors.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(t.dtype, DType::F16);
+            assert_eq!(t.shape, ref_t.shape);
+            assert_eq!(t.raw, ref_t.raw);
+            assert!(
+                !file
+                    .tensors
+                    .iter()
+                    .any(|s| s.name == format!("{name}.scale")),
+                "kept tensor '{name}' must not emit a .scale tensor"
+            );
+        }
+
+        let compressed = file
+            .tensors
+            .iter()
+            .find(|t| t.name == "layer0.weight")
+            .unwrap();
+        let expected_dtype = if variant_idx == 4 {
+            DType::U8
+        } else {
+            DType::I8
+        };
+        assert_eq!(compressed.dtype, expected_dtype);
+        assert!(file.tensors.iter().any(|s| s.name == "layer0.weight.scale"));
+
+        let passthrough = file.tensors.iter().find(|t| t.name == "vocab.ids").unwrap();
+        assert_eq!(passthrough.dtype, DType::I64);
+    }
+
+    let int4_file =
+        read_safetensors_with_metadata(Path::new(&result.variants[4].artifact)).unwrap();
+    let shapes_json = int4_file.metadata.get(INT4_SHAPES_METADATA_KEY).unwrap();
+    let shapes: std::collections::BTreeMap<String, Vec<usize>> =
+        serde_json::from_str(shapes_json).unwrap();
+    assert_eq!(shapes.get("layer0.weight"), Some(&vec![16, 16]));
+    for name in kept_names {
+        assert!(!shapes.contains_key(name));
+    }
+
+    let dequant_out = dir.path().join("dequant.safetensors");
+    let summary = dequantize_safetensors(
+        Path::new(&result.variants[4].artifact),
+        &dequant_out,
+        INT4_BLOCK_SIZE,
+    )
+    .unwrap();
+    assert_eq!(summary.dequantized_fp16, 3);
+    assert_eq!(summary.dequantized_int4, 1);
+    assert_eq!(summary.passthrough, 1);
+
+    let report = fs::read_to_string(&result.report_path).unwrap();
+    assert!(
+        report.contains("- **Keep FP16:** `norm, head` (3 tensors kept in `F16` for INT8/INT4)")
+    );
+
+    let saved: CrushResult =
+        serde_json::from_str(&fs::read_to_string(&result.results_path).unwrap()).unwrap();
+    assert_eq!(saved.keep_fp16_patterns, vec!["norm", "head"]);
+    assert_eq!(saved.fp16_kept_tensors, result.fp16_kept_tensors);
+}
+
+#[test]
+fn test_keep_fp16_empty_matches_default_behavior() {
+    let dir = TempDir::new("crushml_keep_fp16_empty");
+    let result = run_crush(&CrushConfig {
+        demo: true,
+        output_dir: dir.path().join("out"),
+        keep_fp16: Vec::new(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert!(result.keep_fp16_patterns.is_empty());
+    assert!(result.fp16_kept_tensors.is_empty());
+
+    let report = fs::read_to_string(&result.report_path).unwrap();
+    assert!(!report.contains("**Keep FP16:**"));
+
+    let int4_file =
+        read_safetensors_with_metadata(Path::new(&result.variants[4].artifact)).unwrap();
+    assert!(!int4_file.metadata.contains_key(KEEP_FP16_METADATA_KEY));
+}
+
+#[test]
+fn test_keep_fp16_all_float_tensors_matches_fp16_metrics() {
+    let dir = TempDir::new("crushml_keep_fp16_all");
+    let result = run_crush(&CrushConfig {
+        demo: true,
+        output_dir: dir.path().join("out"),
+        keep_fp16: vec!["layer".into(), "head".into()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(result.fp16_kept_tensors.len(), 6);
+    let fp16 = &result.variants[1];
+    for variant in &result.variants[2..5] {
+        assert_eq!(variant.cosine_sim, fp16.cosine_sim);
+        assert_eq!(variant.sqnr_db, fp16.sqnr_db);
+        assert_eq!(variant.rmse, fp16.rmse);
+        assert_eq!(variant.max_abs_diff, fp16.max_abs_diff);
+        assert_eq!(variant.flipped_samples, fp16.flipped_samples);
+
+        let file = read_safetensors_with_metadata(Path::new(&variant.artifact)).unwrap();
+        assert!(!file.tensors.iter().any(|t| t.name.ends_with(".scale")));
+        assert!(file.tensors.iter().all(|t| t.dtype == DType::F16));
+    }
+}
+
+#[test]
+fn test_cli_keep_fp16_flag_and_validation() {
+    let dir = TempDir::new("crushml_cli_keep_fp16");
+
+    let ok = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--keep-fp16", "Head", "--json", "--output"])
+        .arg(dir.path().join("ok"))
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: CrushResult = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(parsed.keep_fp16_patterns, vec!["head"]);
+    assert_eq!(parsed.fp16_kept_tensors, vec!["head.weight", "head.bias"]);
+
+    let bad_empty = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args(["run", "--demo", "--keep-fp16", "head,", "--output"])
+        .arg(dir.path().join("bad_empty"))
+        .output()
+        .unwrap();
+    assert_eq!(bad_empty.status.code(), Some(2));
+
+    let bad_gguf = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args([
+            "run",
+            "--demo",
+            "--format",
+            "gguf",
+            "--keep-fp16",
+            "head",
+            "--output",
+        ])
+        .arg(dir.path().join("bad_gguf"))
+        .output()
+        .unwrap();
+    assert_eq!(bad_gguf.status.code(), Some(2));
 }
