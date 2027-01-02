@@ -524,6 +524,7 @@ cargo test --features eval
 - **Zero impact on default builds:** Default `cargo build` and `cargo test` remain completely free of `candle` and `tokenizers` dependencies and preserve the crate MSRV (Rust 1.75).
 - **Pure-Rust tokenizer backend & MSRV:** `--features eval` enables `candle-core`, `candle-nn`, `candle-transformers`, and `tokenizers` with `default-features = false, features = ["fancy-regex"]` (no `onig` / C++ regex toolchain required across Linux, macOS, and Windows). Building with `--features eval` requires **Rust 1.89+** due to transitive `candle` dependencies.
 - **Evaluation mode:** `crushml::eval::BertEmbeddingModel` loads `config.json`, `tokenizer.json`, and `model.safetensors` (or sharded `model.safetensors.index.json`), quantizes and immediately dequantizes floating-point weights in memory for `fp16`, `int8_tensor`, `int8_channel`, and `int4_packed`, applies masked mean pooling (default) or CLS pooling plus L2 normalization, and labels every output batch with `evaluation_mode: "dequantized_f32_weights"` (measuring dequantized-weight numerical fidelity, not integer kernel execution or inference latency).
+- **Drift per layer (library):** `BertEmbeddingModel::layer_drift(variant, &config)` compares the dequantized weights with the FP32 baseline and lists the embeddings, each encoder layer and the pooler with their cosine similarity, RMSE and share of the total error, largest first. Use it to find the layers to keep in `FP16` when `recall@k` drops. It measures weight error, not the effect on the final embeddings.
 
 ---
 
