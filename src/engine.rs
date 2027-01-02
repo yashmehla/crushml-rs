@@ -441,6 +441,85 @@ fn round6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
+fn escape_md_code_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+}
+
+/// Summarize tensor counts and total bytes per dtype, sorted by descending total
+/// bytes, descending count, and ascending dtype name.
+fn summarize_dtypes(infos: &[TensorInfo]) -> Vec<(&'static str, usize, u64)> {
+    let mut by_dtype: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+    for info in infos {
+        let entry = by_dtype.entry(info.dtype.as_str()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(info.byte_len as u64);
+    }
+    let mut rows: Vec<(&'static str, usize, u64)> = by_dtype
+        .into_iter()
+        .map(|(dtype, (count, bytes))| (dtype, count, bytes))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    rows
+}
+
+/// Return up to `limit` largest tensors sorted by descending byte size, with
+/// deterministic ascending name tie-breaking.
+fn top_largest_tensors(infos: &[TensorInfo], limit: usize) -> Vec<&TensorInfo> {
+    let mut ranked: Vec<&TensorInfo> = infos.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.byte_len
+            .cmp(&a.byte_len)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+fn append_dtype_breakdown_md(md: &mut Vec<String>, infos: &[TensorInfo]) {
+    let rows = summarize_dtypes(infos);
+    if rows.is_empty() {
+        return;
+    }
+    md.push(String::new());
+    md.push("## DType Breakdown".to_string());
+    md.push(String::new());
+    md.push("| DType | Tensors | Total Bytes | Size |".to_string());
+    md.push("| :--- | ---: | ---: | ---: |".to_string());
+    for (dtype, count, total_bytes) in rows {
+        md.push(format!(
+            "| `{dtype}` | {count} | {total_bytes} | {} |",
+            format_bytes_kb(total_bytes as f64 / 1024.0)
+        ));
+    }
+}
+
+fn append_top_tensors_md(md: &mut Vec<String>, infos: &[TensorInfo], limit: usize) {
+    let top = top_largest_tensors(infos, limit);
+    if top.is_empty() {
+        return;
+    }
+    md.push(String::new());
+    md.push(format!("## Top {} Largest Tensors", limit));
+    md.push(String::new());
+    md.push("| Rank | Tensor | DType | Shape | Bytes | Size |".to_string());
+    md.push("| ---: | :--- | :--- | :--- | ---: | ---: |".to_string());
+    for (idx, info) in top.iter().enumerate() {
+        md.push(format!(
+            "| {} | `{}` | `{}` | `{:?}` | {} | {} |",
+            idx + 1,
+            escape_md_code_cell(&info.name),
+            info.dtype.as_str(),
+            info.shape,
+            info.byte_len,
+            format_bytes_kb(info.byte_len as f64 / 1024.0)
+        ));
+    }
+}
+
 /// Format a size in kilobytes human-readably as KB, MB, or GB.
 pub fn format_bytes_kb(size_kb: f64) -> String {
     if size_kb >= 1024.0 * 1024.0 {
@@ -1092,6 +1171,8 @@ fn run_crush_with_source(
     }
     md.push(String::new());
     md.push("SQNR is N/A when the signal or error energy is zero, or when the comparison is unavailable. RMSE is zero for exact finite reconstruction.".to_string());
+    append_dtype_breakdown_md(&mut md, &infos);
+    append_top_tensors_md(&mut md, &infos, 5);
     write_new_file(&report_path, md.join("\n"))?;
 
     Ok(result)

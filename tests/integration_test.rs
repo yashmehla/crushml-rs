@@ -324,8 +324,12 @@ fn test_cli_demo_json_stdout() {
         );
         assert_eq!(cells[6], format!("{:.6e}", variant.rmse.unwrap()));
     }
+    let variant_section = report
+        .split("## DType Breakdown")
+        .next()
+        .expect("variant table precedes DType Breakdown");
     assert_eq!(
-        report
+        variant_section
             .lines()
             .filter(|line| line.starts_with("| `"))
             .count(),
@@ -3159,4 +3163,224 @@ fn test_safetensors_rejects_overlapping_offsets_and_allows_adjacent_empty() {
     let mmap = unsafe { SafetensorsReader::open_mmap(&valid) }.unwrap();
     assert_eq!(stream.tensors.len(), 3);
     assert_eq!(mmap.tensors.len(), 3);
+}
+
+#[test]
+fn test_report_md_dtype_breakdown_and_top_5_single_file() {
+    let dir = TempDir::new("crushml_report_sections_single");
+    let model_path = dir.path().join("mixed.safetensors");
+
+    let tensors = vec![
+        // 1. Largest: 1024 bytes (F32, [16, 16])
+        TensorData::from_f32("encoder.fc1.weight", vec![16, 16], &[0.25_f32; 256]),
+        // 2. Tied second largest: 512 bytes (F32, [8, 16]) - "a_tied" sorts before "b_tied"
+        TensorData::from_f32("a_tied.weight", vec![8, 16], &[0.125_f32; 128]),
+        // 3. Tied second largest: 512 bytes (F16, [16, 16])
+        TensorData {
+            name: "b_tied.weight".into(),
+            dtype: DType::F16,
+            shape: vec![16, 16],
+            raw: [0x00, 0x3C].repeat(256), // 1.0 in f16
+        },
+        // 4. Fourth largest: 256 bytes (F16, [128])
+        TensorData {
+            name: "embed.proj".into(),
+            dtype: DType::F16,
+            shape: vec![128],
+            raw: [0x00, 0x38].repeat(128), // 0.5 in f16
+        },
+        // 5. Fifth largest: 128 bytes (I64, [16])
+        TensorData {
+            name: "token.ids".into(),
+            dtype: DType::I64,
+            shape: vec![16],
+            raw: (0_i64..16).flat_map(|v| v.to_le_bytes()).collect(),
+        },
+        // 6. Sixth (excluded from top-5): 32 bytes (F32, [8])
+        TensorData::from_f32("small.bias", vec![8], &[0.01_f32; 8]),
+        // 7. Seventh (excluded from top-5): 16 bytes (U8, [16])
+        TensorData {
+            name: "tiny.mask".into(),
+            dtype: DType::U8,
+            shape: vec![16],
+            raw: vec![1_u8; 16],
+        },
+    ];
+    write_safetensors(&model_path, &tensors, None).unwrap();
+
+    let result = sweep(&model_path, dir.path().join("out")).unwrap();
+    let report = fs::read_to_string(&result.report_path).unwrap();
+
+    // Verify DType Breakdown section (sorted by descending total bytes):
+    // F32: 3 tensors, 1024 + 512 + 32 = 1568 bytes (1.53 KB)
+    // F16: 2 tensors, 512 + 256 = 768 bytes (0.75 KB)
+    // I64: 1 tensor, 128 bytes (0.12 KB)
+    // U8:  1 tensor, 16 bytes (0.02 KB)
+    let dtype_section_idx = report
+        .find("## DType Breakdown")
+        .expect("report.md should include DType Breakdown section");
+    let top_section_idx = report
+        .find("## Top 5 Largest Tensors")
+        .expect("report.md should include Top 5 Largest Tensors section");
+    assert!(dtype_section_idx < top_section_idx);
+
+    let dtype_section = &report[dtype_section_idx..top_section_idx];
+    let f32_row = "| `F32` | 3 | 1568 | 1.53 KB |";
+    let f16_row = "| `F16` | 2 | 768 | 0.75 KB |";
+    let i64_row = "| `I64` | 1 | 128 | 0.12 KB |";
+    let u8_row = "| `U8` | 1 | 16 | 0.02 KB |";
+    for row in [f32_row, f16_row, i64_row, u8_row] {
+        assert!(
+            dtype_section.contains(row),
+            "expected dtype row '{row}' in:\n{dtype_section}"
+        );
+    }
+    assert!(dtype_section.find(f32_row) < dtype_section.find(f16_row));
+    assert!(dtype_section.find(f16_row) < dtype_section.find(i64_row));
+    assert!(dtype_section.find(i64_row) < dtype_section.find(u8_row));
+
+    // Verify Top 5 Largest Tensors section:
+    let top_section = &report[top_section_idx..];
+    let expected_top = [
+        "| 1 | `encoder.fc1.weight` | `F32` | `[16, 16]` | 1024 | 1.00 KB |",
+        "| 2 | `a_tied.weight` | `F32` | `[8, 16]` | 512 | 0.50 KB |",
+        "| 3 | `b_tied.weight` | `F16` | `[16, 16]` | 512 | 0.50 KB |",
+        "| 4 | `embed.proj` | `F16` | `[128]` | 256 | 0.25 KB |",
+        "| 5 | `token.ids` | `I64` | `[16]` | 128 | 0.12 KB |",
+    ];
+    let mut prev_pos = 0;
+    for row in expected_top {
+        let pos = top_section
+            .find(row)
+            .unwrap_or_else(|| panic!("expected top-5 row '{row}' in:\n{top_section}"));
+        assert!(pos > prev_pos, "rows should appear in rank order");
+        prev_pos = pos;
+    }
+    assert!(
+        !top_section.contains("small.bias"),
+        "6th largest tensor should not appear in top-5 table"
+    );
+    assert!(
+        !top_section.contains("tiny.mask"),
+        "7th largest tensor should not appear in top-5 table"
+    );
+}
+
+#[test]
+fn test_report_md_dtype_breakdown_and_top_5_sharded() {
+    let dir = TempDir::new("crushml_report_sections_sharded");
+
+    let shard1 = vec![
+        TensorData::from_f32("layer0.weight", vec![16, 16], &[0.2_f32; 256]), // 1024 B
+        TensorData {
+            name: "layer0.scale_f16".into(),
+            dtype: DType::F16,
+            shape: vec![64],
+            raw: [0x00, 0x3C].repeat(64), // 128 B
+        },
+        TensorData {
+            name: "meta.flags".into(),
+            dtype: DType::U8,
+            shape: vec![8],
+            raw: vec![1_u8; 8], // 8 B (6th largest, excluded from top-5)
+        },
+    ];
+    let shard2 = vec![
+        TensorData::from_f32("layer1.weight", vec![8, 16], &[-0.1_f32; 128]), // 512 B
+        TensorData {
+            name: "layer1.proj_f16".into(),
+            dtype: DType::F16,
+            shape: vec![128],
+            raw: [0x00, 0x38].repeat(128), // 256 B
+        },
+        TensorData {
+            name: "vocab.ids".into(),
+            dtype: DType::I64,
+            shape: vec![8],
+            raw: (0_i64..8).flat_map(|v| v.to_le_bytes()).collect(), // 64 B
+        },
+    ];
+
+    let shards = vec![(SHARD_1, shard1.clone()), (SHARD_2, shard2.clone())];
+    let checkpoint = write_sharded(dir.path(), &shards);
+
+    let single_path = dir.path().join("merged.safetensors");
+    let mut merged = Vec::new();
+    merged.extend(shard1);
+    merged.extend(shard2);
+    write_safetensors(&single_path, &merged, None).unwrap();
+
+    let sharded_res = sweep(&checkpoint, dir.path().join("out_sharded")).unwrap();
+    let single_res = sweep(&single_path, dir.path().join("out_single")).unwrap();
+
+    let sharded_report = fs::read_to_string(&sharded_res.report_path).unwrap();
+    let single_report = fs::read_to_string(&single_res.report_path).unwrap();
+
+    let sharded_tail = &sharded_report[sharded_report
+        .find("## DType Breakdown")
+        .expect("sharded report.md should include DType Breakdown")..];
+    let single_tail = &single_report[single_report
+        .find("## DType Breakdown")
+        .expect("single report.md should include DType Breakdown")..];
+
+    assert_eq!(
+        sharded_tail, single_tail,
+        "sharded and single-file report.md summary sections should match identically"
+    );
+
+    assert!(sharded_tail.contains("| `F32` | 2 | 1536 | 1.50 KB |"));
+    assert!(sharded_tail.contains("| `F16` | 2 | 384 | 0.38 KB |"));
+    assert!(sharded_tail.contains("| `I64` | 1 | 64 | 0.06 KB |"));
+    assert!(sharded_tail.contains("| `U8` | 1 | 8 | 0.01 KB |"));
+    assert!(sharded_tail.contains("| 1 | `layer0.weight` | `F32` | `[16, 16]` | 1024 | 1.00 KB |"));
+    assert!(sharded_tail.contains("| 2 | `layer1.weight` | `F32` | `[8, 16]` | 512 | 0.50 KB |"));
+    assert!(sharded_tail.contains("| 3 | `layer1.proj_f16` | `F16` | `[128]` | 256 | 0.25 KB |"));
+    assert!(sharded_tail.contains("| 4 | `layer0.scale_f16` | `F16` | `[64]` | 128 | 0.12 KB |"));
+    assert!(sharded_tail.contains("| 5 | `vocab.ids` | `I64` | `[8]` | 64 | 0.06 KB |"));
+    assert!(!sharded_tail.contains("meta.flags"));
+}
+
+#[test]
+fn test_results_json_legacy_deserialization_backward_compatible() {
+    let legacy_json = r#"{
+      "run_id": "run-legacy",
+      "source_model": "legacy.safetensors",
+      "backend": "rust-safetensors",
+      "tensor_count": 2,
+      "total_params": 16,
+      "recommended_variant": "fp16",
+      "baseline_size_kb": 1.0,
+      "best_size_kb": 0.5,
+      "compression_ratio": 2.0,
+      "variants": [
+        {
+          "variant": "fp16",
+          "dtype": "F16",
+          "size_kb": 0.5,
+          "size_reduction_pct": 50.0,
+          "accuracy": null,
+          "accuracy_delta": null,
+          "cosine_sim": 0.999999,
+          "max_abs_diff": 0.0001,
+          "flipped_samples": 0,
+          "p50_ms": 0.1,
+          "p95_ms": 0.2,
+          "artifact": "model_fp16.safetensors"
+        }
+      ],
+      "flips": [],
+      "output_dir": ".crushml/run-legacy",
+      "best_artifact_path": "model_fp16.safetensors",
+      "rust_snippet_path": "infer.rs",
+      "ts_snippet_path": "infer.ts",
+      "report_path": "report.md",
+      "results_path": "results.json"
+    }"#;
+
+    let parsed: CrushResult =
+        serde_json::from_str(legacy_json).expect("legacy results.json must remain deserializable");
+    assert_eq!(parsed.run_id, "run-legacy");
+    assert_eq!(parsed.variants.len(), 1);
+    assert_eq!(parsed.variants[0].sqnr_db, None);
+    assert_eq!(parsed.variants[0].rmse, None);
 }
