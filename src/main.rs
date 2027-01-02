@@ -210,11 +210,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Compare two .safetensors checkpoints tensor by tensor.
+    /// Compare two .safetensors checkpoints or two .onnx models tensor by tensor.
     Diff {
-        /// Original .safetensors checkpoint.
+        /// Original .safetensors checkpoint or .onnx model.
         baseline: PathBuf,
-        /// Checkpoint to compare against the baseline.
+        /// Checkpoint or model to compare against the baseline. It must have the same format.
         candidate: PathBuf,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]

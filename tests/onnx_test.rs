@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
+use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{run_crush, CrushConfig};
 use crushml::onnx::{
-    quantize_model, read_initializers, read_weights, Precision, FLOAT, FLOAT16, INT8,
+    quantize_model, read_initializers, read_tensors, read_weights, Precision, FLOAT, FLOAT16, INT8,
 };
 use half::f16;
 
@@ -46,8 +47,29 @@ fn value_info(name: &str) -> Vec<u8> {
 }
 
 fn model(opset: u64, initializers: &[Vec<u8>], inputs: &[&str]) -> Vec<u8> {
-    let node = [bytes(1, b"x"), bytes(2, b"y"), bytes(4, b"Identity")].concat();
-    let mut graph = bytes(1, &node);
+    model_with(
+        opset,
+        &[node("Identity", &["x"], "y", &[])],
+        initializers,
+        inputs,
+    )
+}
+
+fn node(op: &str, inputs: &[&str], output: &str, attrs: &[(&str, u64)]) -> Vec<u8> {
+    let mut out: Vec<u8> = inputs.iter().flat_map(|i| bytes(1, i.as_bytes())).collect();
+    out.extend(bytes(2, output.as_bytes()));
+    out.extend(bytes(4, op.as_bytes()));
+    for (key, value) in attrs {
+        out.extend(bytes(
+            5,
+            &[bytes(1, key.as_bytes()), uint(3, *value)].concat(),
+        ));
+    }
+    out
+}
+
+fn model_with(opset: u64, nodes: &[Vec<u8>], initializers: &[Vec<u8>], inputs: &[&str]) -> Vec<u8> {
+    let mut graph: Vec<u8> = nodes.iter().flat_map(|n| bytes(1, n)).collect();
     for t in initializers {
         graph.extend(bytes(5, t));
     }
@@ -277,5 +299,277 @@ fn run_rejects_options_that_do_not_apply() {
     assert!(crushml::engine::run_gguf_export(&cfg).is_err());
     // SAFETY: `.onnx` input is rejected before anything is mapped.
     assert!(unsafe { crushml::run_crush_mmap(&cfg) }.is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------- crushml diff
+
+/// Write two models and compare them through the library.
+fn diff_models(tag: &str, baseline: &[u8], candidate: &[u8]) -> Vec<TensorDiff> {
+    let dir = temp_dir(tag);
+    let (a, b) = (dir.join("a.onnx"), dir.join("b.ONNX"));
+    fs::write(&a, baseline).unwrap();
+    fs::write(&b, candidate).unwrap();
+    let rows = diff_checkpoints(&a, &b).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    rows
+}
+
+fn row<'a>(rows: &'a [TensorDiff], name: &str) -> &'a TensorDiff {
+    rows.iter().find(|r| r.name == name).unwrap()
+}
+
+fn run_diff(a: &Path, b: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .arg("diff")
+        .args([a, b])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn diff_matches_weights_with_the_outputs_of_a_run() {
+    let dir = temp_dir("diff-run");
+    let input = dir.join("model.onnx");
+    fs::write(&input, sample()).unwrap();
+    let result = run_crush(&config(&input, &dir.join("out"))).unwrap();
+
+    // 6 values of 4 or 2 bytes, then the INT8 data with its scales and zero points.
+    for (variant, dtype, from_f32, from_f16) in [
+        ("fp16", "F16", -12, 0),
+        ("int8_tensor", "I8", 6 + 4 + 1 - 24, 6 + 4 + 1 - 12),
+        ("int8_channel", "I8", 6 + 8 + 2 - 24, 6 + 8 + 2 - 12),
+    ] {
+        let artifact = &result
+            .variants
+            .iter()
+            .find(|v| v.variant == variant)
+            .unwrap()
+            .artifact;
+        let rows = diff_checkpoints(&input, Path::new(artifact)).unwrap();
+        // No row for w__scale and the other tensors behind a weight.
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["bias", "default", "half", "packed", "w"]);
+
+        for name in ["w", "half"] {
+            let r = row(&rows, name);
+            assert_eq!(r.candidate_dtype, Some(dtype), "{variant} {name}");
+            assert!(r.cosine_similarity.unwrap() > 0.999);
+            assert!(r.max_abs_diff.unwrap() <= 1.0 / 127.0);
+        }
+        assert_eq!(row(&rows, "w").size_delta_bytes, from_f32, "{variant}");
+        assert_eq!(row(&rows, "w").exact_match, Some(false));
+        assert_eq!(row(&rows, "half").size_delta_bytes, from_f16, "{variant}");
+        assert_eq!(row(&rows, "half").exact_match, Some(variant == "fp16"));
+        assert_eq!(row(&rows, "bias").exact_match, Some(true));
+        assert_eq!(row(&rows, "bias").dtype_changed, Some(false));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn diff_of_equal_models_has_only_exact_matches() {
+    for model in [
+        sample(),
+        quantize_model(&sample(), Precision::Int8Channel).unwrap(),
+    ] {
+        let rows = diff_models("diff-equal", &model, &model);
+        assert_eq!(rows.len(), 5);
+        for r in &rows {
+            assert_eq!(r.exact_match, Some(true), "{}", r.name);
+            assert_eq!(r.size_delta_bytes, 0);
+            assert_eq!(r.sqnr_db, None);
+        }
+    }
+}
+
+#[test]
+fn diff_sees_a_changed_storage_type_when_the_values_are_equal() {
+    let original = model(
+        17,
+        &[tensor("w", FLOAT, &[1, 2], raw_f32(&[127.0, 1.0]))],
+        &[],
+    );
+    let quantized = quantize_model(&original, Precision::Int8Tensor).unwrap();
+    let rows = diff_models("diff-stored", &original, &quantized);
+    let r = row(&rows, "w");
+    assert_eq!(r.max_abs_diff, Some(0.0));
+    assert_eq!(r.dtype_changed, Some(true));
+    assert_eq!(r.exact_match, Some(false));
+}
+
+#[test]
+fn diff_reads_every_way_to_store_a_tensor() {
+    let minus_two = varint((-2_i64) as u64);
+    let doubles: Vec<u8> = [1.5_f64, -2.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let typed = model(
+        17,
+        &[
+            tensor("i32", 6, &[2], [uint(5, 7), bytes(5, &minus_two)].concat()),
+            tensor(
+                "i64",
+                7,
+                &[2],
+                bytes(7, &[varint(7), minus_two.clone()].concat()),
+            ),
+            tensor("u32", 12, &[1], uint(11, 9)),
+            tensor("bool", 9, &[2], bytes(5, &[1, 0])),
+            tensor("f64", 11, &[2], bytes(10, &doubles)),
+        ],
+        &[],
+    );
+    let ints = |v: [i64; 2], width: usize| -> Vec<u8> {
+        v.iter()
+            .flat_map(|v| v.to_le_bytes()[..width].to_vec())
+            .collect()
+    };
+    let raw = model(
+        17,
+        &[
+            tensor("i32", 6, &[2], bytes(9, &ints([7, -2], 4))),
+            tensor("i64", 7, &[2], bytes(9, &ints([7, 3], 8))),
+            tensor("u32", 12, &[1], bytes(9, &[9, 0, 0, 0])),
+            tensor("bool", 9, &[2], bytes(9, &[1, 0])),
+            tensor("f64", 11, &[2], bytes(9, &doubles)),
+        ],
+        &[],
+    );
+    let rows = diff_models("diff-typed", &typed, &raw);
+    for name in ["i32", "u32", "bool", "f64"] {
+        assert_eq!(row(&rows, name).exact_match, Some(true), "{name}");
+    }
+    assert_eq!(row(&rows, "i64").exact_match, Some(false));
+    assert_eq!(row(&rows, "i64").max_abs_diff, Some(5.0));
+}
+
+#[test]
+fn diff_compares_types_without_numeric_support_by_their_data() {
+    let text = |name: &str, s: &[u8]| tensor(name, 8, &[1], bytes(6, s));
+    let a = model(17, &[text("same", b"cat"), text("other", b"cat")], &[]);
+    let b = model(17, &[text("same", b"cat"), text("other", b"dog")], &[]);
+    let rows = diff_models("diff-opaque", &a, &b);
+    assert_eq!(row(&rows, "same").baseline_dtype, Some("STRING"));
+    assert_eq!(row(&rows, "same").exact_match, Some(true));
+    assert_eq!(row(&rows, "other").exact_match, Some(false));
+
+    let number = model(17, &[tensor("same", FLOAT, &[1], raw_f32(&[1.0]))], &[]);
+    let rows = diff_models("diff-opaque-type", &a, &number);
+    assert_eq!(
+        row(&rows, "same").reason,
+        Some("unsupported baseline dtype")
+    );
+}
+
+#[test]
+fn diff_reports_missing_and_reshaped_initializers() {
+    let a = model(
+        17,
+        &[
+            tensor("gone", FLOAT, &[1], raw_f32(&[1.0])),
+            tensor("w", FLOAT, &[2, 3], raw_f32(&W)),
+        ],
+        &[],
+    );
+    let b = model(
+        17,
+        &[
+            tensor("added", FLOAT, &[1], raw_f32(&[1.0])),
+            tensor("w", FLOAT, &[3, 2], raw_f32(&W)),
+        ],
+        &[],
+    );
+    let rows = diff_models("diff-missing", &a, &b);
+    assert_eq!(row(&rows, "added").status, "missing_in_baseline");
+    assert_eq!(row(&rows, "added").size_delta_bytes, 4);
+    assert_eq!(row(&rows, "gone").status, "missing_in_candidate");
+    assert_eq!(row(&rows, "w").reason, Some("shape mismatch"));
+}
+
+#[test]
+fn tensors_behind_a_weight_stay_listed_if_another_node_reads_them() {
+    let build = |extra: &[Vec<u8>]| {
+        let mut nodes = vec![node(
+            "DequantizeLinear",
+            &["q", "scale"],
+            "w",
+            &[("axis", 0)],
+        )];
+        nodes.extend_from_slice(extra);
+        let initializers = [
+            tensor("q", INT8, &[1, 2], bytes(9, &[1, 2])),
+            tensor("scale", FLOAT, &[], raw_f32(&[0.5])),
+        ];
+        model_with(17, &nodes, &initializers, &[])
+    };
+    let names = |model: &[u8]| -> Vec<String> {
+        read_tensors(model)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect()
+    };
+    assert_eq!(names(&build(&[])), ["w"]);
+    let shared = build(&[node("Mul", &["x", "scale"], "y", &[])]);
+    assert_eq!(names(&shared), ["w", "scale"]);
+    // A cast to an integer type is not a weight.
+    let cast = build(&[node("Cast", &["w"], "ids", &[("to", 7)])]);
+    assert_eq!(names(&cast), ["w"]);
+}
+
+#[test]
+fn diff_command_applies_filters_and_limits_to_onnx_models() {
+    let dir = temp_dir("diff-cli");
+    let (a, b) = (dir.join("a.onnx"), dir.join("b.onnx"));
+    fs::write(&a, sample()).unwrap();
+    fs::write(
+        &b,
+        quantize_model(&sample(), Precision::Int8Tensor).unwrap(),
+    )
+    .unwrap();
+
+    let output = run_diff(&a, &b, &["--json", "--only-changed"]);
+    assert!(output.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["half", "packed", "w"]);
+
+    assert!(run_diff(&a, &b, &["--max-abs", "0.01", "--strict"])
+        .status
+        .success());
+    let output = run_diff(&a, &b, &["--max-abs", "0.000001"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds --max-abs"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn diff_rejects_mixed_formats_and_broken_models() {
+    let dir = temp_dir("diff-errors");
+    let (onnx, other) = (dir.join("a.onnx"), dir.join("b.safetensors"));
+    let broken = dir.join("broken.onnx");
+    fs::write(&onnx, sample()).unwrap();
+    fs::write(&other, b"never read").unwrap();
+    let short = tensor("w", 7, &[2], bytes(9, &[0; 8]));
+    fs::write(&broken, model(17, &[short], &[])).unwrap();
+
+    for (a, b) in [(&onnx, &other), (&other, &onnx)] {
+        let output = run_diff(a, b, &[]);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(stderr.contains("can only be compared with another .onnx model"));
+    }
+    let output = run_diff(&onnx, &broken, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("Candidate: Tensor 'w' data does not match its shape"));
     fs::remove_dir_all(dir).unwrap();
 }
