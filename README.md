@@ -244,6 +244,54 @@ Library callers opting into memory mapping must use the explicitly `unsafe`
 `SafetensorsReader::open_mmap`, `CheckpointReader::open_mmap`, or
 `crushml::run_crush_mmap` entry points.
 
+### Hugging Face Hub downloads (`--features hf`)
+
+Default builds do **not** include the outbound Hugging Face model-download client or its
+HTTP/TLS dependencies (`crushml` still includes its local loopback HTTP studio dashboard).
+Passing `hf://org/repo` to a default build exits with code `1` and an actionable hint to
+rebuild with `--features hf` or download `model.safetensors` manually.
+
+To enable downloading public single-file repositories directly in `crushml run`:
+
+```bash
+# Build or install with the optional feature enabled
+cargo build --features hf
+cargo install --path . --features hf
+
+# Download (and cache) https://huggingface.co/<org>/<repo>/resolve/main/model.safetensors
+cargo run --features hf -- run hf://org/repo
+```
+
+- **Scope:** Public repositories only, `main` revision, single `model.safetensors` file,
+  and the `crushml run` command only. Authentication tokens, custom revisions/filenames,
+  and automatic sharded checkpoint downloads are not supported.
+- **Cache location and naming:** Cached under the user cache directory (`$XDG_CACHE_HOME`
+  or `$HOME/.cache` on Linux, `%LOCALAPPDATA%` on Windows, `$HOME/Library/Caches` on
+  macOS) at:
+  `<cache_root>/crushml/hf/<hex(org)>/<hex(repo)>/model.safetensors`
+  Lowercase hexadecimal encoding preserves exact case-sensitive repository identity,
+  prevents collisions on case-insensitive filesystems, and avoids Windows reserved-name
+  conflicts (note: very long `org`/`repo` pairs can hit legacy Windows 260-character
+  `MAX_PATH` limits if long paths are disabled).
+- **Reuse and manual refresh:** Valid cached files are reused indefinitely without making
+  network requests. To refresh a model, delete its cached `model.safetensors` file and
+  re-run.
+- **Corrupted cache entries:** `crushml` never automatically deletes or overwrites an
+  existing cache entry. If a cached file fails structural `.safetensors` validation,
+  remove that file manually before re-running.
+- **Filesystem requirements:** Downloads stream to a unique temporary file in the cache
+  directory and are published via a no-clobber hard link, so the cache filesystem must
+  support hard links. Keep the cache directory under trusted user control; path-based
+  checks do not eliminate all filesystem TOCTOU races.
+- **Safety with `--mmap`:** Do not modify or delete cached `model.safetensors` files
+  while another `crushml` process is running with `--mmap`.
+- **Timeouts and limits:** Downloads use explicit connect (`15s`), per-read (`60s`), and
+  write (`15s`) timeouts, enforce HTTPS on every redirect hop (up to `5` hops), verify
+  `Content-Length` when provided, enforce the official `100 MB` SafeTensors header-size
+  limit, reject symlinks/reparse points in application-controlled cache paths, and
+  structurally validate the `.safetensors` header before publishing. Structural validation
+  is not cryptographic integrity verification.
+
 ## Regenerate loaders from a saved run
 
 ```bash

@@ -31,5 +31,9 @@ jobs:
         run: cargo clippy --all-targets --features eval -- -D warnings
       - name: Run tests (--features eval)
         run: cargo test --features eval --verbose
+      - name: Check clippy (hf feature)
+        run: cargo clippy --all-targets --features hf -- -D warnings
+      - name: Run tests (hf feature)
+        run: cargo test --features hf --verbose
       - name: Smoke test CLI demo
         run: cargo run -- run --demo --json

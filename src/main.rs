@@ -17,6 +17,7 @@ use crushml::engine::{
     run_crush_mmap, run_gguf_export, run_gguf_export_with_types, validate_int4_block_size,
     CrushConfig, INT4_BLOCK_SIZE,
 };
+use crushml::hf::resolve_model_path;
 use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
@@ -819,16 +820,7 @@ fn main() {
                 eprintln!("Error: {e}");
                 process::exit(2);
             }
-            let cfg = CrushConfig {
-                model_path,
-                output_dir: output,
-                max_cosine_drop: max_drop,
-                int4_clip_search,
-                int4_block_size: block_size,
-                demo,
-                seed: 42,
-            };
-            if format == ExportFormat::Gguf {
+            let selected_gguf_types = if format == ExportFormat::Gguf {
                 if ui {
                     eprintln!("Error: --ui is currently supported only for safetensors");
                     process::exit(2);
@@ -853,13 +845,12 @@ fn main() {
                     eprintln!("Error: --mmap is only supported for the safetensors sweep");
                     process::exit(2);
                 }
-
                 if block_size != INT4_BLOCK_SIZE {
                     eprintln!("Error: --block-size is only supported for the safetensors sweep");
                     process::exit(2);
                 }
 
-                let selected_gguf_types = match gguf_types.as_deref() {
+                match gguf_types.as_deref() {
                     Some(raw) => match parse_gguf_types(raw) {
                         Ok(types) => Some(types),
                         Err(error) => {
@@ -868,8 +859,32 @@ fn main() {
                         }
                     },
                     None => None,
-                };
-
+                }
+            } else {
+                None
+            };
+            let model_path = if demo {
+                model_path
+            } else {
+                let raw_path = model_path.expect("model_path is checked when !demo");
+                match resolve_model_path(&raw_path) {
+                    Ok(resolved) => Some(resolved),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(1);
+                    }
+                }
+            };
+            let cfg = CrushConfig {
+                model_path,
+                output_dir: output,
+                max_cosine_drop: max_drop,
+                int4_clip_search,
+                int4_block_size: block_size,
+                demo,
+                seed: 42,
+            };
+            if format == ExportFormat::Gguf {
                 let result = match selected_gguf_types.as_deref() {
                     Some(types) => run_gguf_export_with_types(&cfg, types),
                     None => run_gguf_export(&cfg),
