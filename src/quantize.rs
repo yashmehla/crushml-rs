@@ -14,6 +14,8 @@
 
 use half::f16;
 
+use crate::safetensors::{f8_e4m3_to_f32, f8_e5m2_to_f32};
+
 /// Return the SIMD backend selected by the runtime CPU feature detection.
 pub fn active_simd_backend() -> &'static str {
     #[cfg(target_arch = "x86_64")]
@@ -76,6 +78,133 @@ pub fn dequantize_fp16_bytes(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(2)
         .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
+}
+
+/// Encode a single `f32` value into OCP FP8 E4M3FN (`F8_E4M3`, exponent bias 7).
+///
+/// Matches the safetensors `F8_E4M3` layout: no infinities, finite values saturate
+/// to `±448.0` (`0x7E` / `0xFE`), `NaN` encodes as `0x7F` / `0xFF`, signed zeros
+/// are preserved (`0x00` / `0x80`), and ties round to nearest even.
+#[inline]
+fn f32_to_f8_e4m3(x: f32) -> u8 {
+    // 448.0_f32 = 1.75 * 2^8 => exponent 135 (0x87), mantissa 0b110_0000... => 0x43E0_0000
+    const E4M3_MAX_F32_BITS: u32 = 0x43E0_0000;
+    const F32_INF_BITS: u32 = 0x7F80_0000;
+
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7FFF_FFFF;
+
+    if abs_bits > F32_INF_BITS {
+        return sign | 0x7F;
+    }
+    if abs_bits >= E4M3_MAX_F32_BITS {
+        return sign | 0x7E;
+    }
+    if abs_bits == 0 {
+        return sign;
+    }
+
+    let f32_exp = ((abs_bits >> 23) & 0xFF) as i32;
+    let f32_mant = abs_bits & 0x007F_FFFF;
+    let e4_exp = f32_exp - 120; // (f32_exp - 127) + 7
+
+    if e4_exp >= 1 {
+        let mant3 = f32_mant >> 20;
+        let rem = f32_mant & 0x000F_FFFF;
+        let round_up = rem > 0x0008_0000 || (rem == 0x0008_0000 && (mant3 & 1) == 1);
+        let packed = (((e4_exp as u32) << 3) | mant3) + u32::from(round_up);
+        return sign | (packed as u8);
+    }
+
+    // Subnormal or underflow: smallest positive E4M3 subnormal is 2^-9;
+    // half of that is 2^-10 (f32_exp == 117, mant == 0).
+    if f32_exp < 117 {
+        return sign;
+    }
+
+    let sig = 0x0080_0000 | f32_mant;
+    let shift = (141 - f32_exp) as u32; // in 21..=24
+    let sub = sig >> shift;
+    let half = 1u32 << (shift - 1);
+    let rem = sig & ((1u32 << shift) - 1);
+    let round_up = rem > half || (rem == half && (sub & 1) == 1);
+    sign | ((sub + u32::from(round_up)) as u8)
+}
+
+/// Encode a single `f32` value into IEEE-like FP8 E5M2 (`F8_E5M2`, exponent bias 15).
+///
+/// Matches the safetensors `F8_E5M2` layout: max finite `±57344.0` (`0x7B` / `0xFB`),
+/// overflows and infinities encode as `±Inf` (`0x7C` / `0xFC`), `NaN` encodes as
+/// `0x7E` / `0xFE`, signed zeros are preserved (`0x00` / `0x80`), and ties round
+/// to nearest even.
+#[inline]
+fn f32_to_f8_e5m2(x: f32) -> u8 {
+    const F32_INF_BITS: u32 = 0x7F80_0000;
+
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7FFF_FFFF;
+
+    if abs_bits > F32_INF_BITS {
+        return sign | 0x7E;
+    }
+    if abs_bits == F32_INF_BITS {
+        return sign | 0x7C;
+    }
+    if abs_bits == 0 {
+        return sign;
+    }
+
+    let f32_exp = ((abs_bits >> 23) & 0xFF) as i32;
+    let f32_mant = abs_bits & 0x007F_FFFF;
+    let e5_exp = f32_exp - 112; // (f32_exp - 127) + 15
+
+    if e5_exp >= 31 {
+        return sign | 0x7C;
+    }
+
+    if e5_exp >= 1 {
+        let mant2 = f32_mant >> 21;
+        let rem = f32_mant & 0x001F_FFFF;
+        let round_up = rem > 0x0010_0000 || (rem == 0x0010_0000 && (mant2 & 1) == 1);
+        let packed = (((e5_exp as u32) << 2) | mant2) + u32::from(round_up);
+        return sign | (packed as u8);
+    }
+
+    // Subnormal or underflow: smallest positive E5M2 subnormal is 2^-16;
+    // half of that is 2^-17 (f32_exp == 110, mant == 0).
+    if f32_exp < 110 {
+        return sign;
+    }
+
+    let sig = 0x0080_0000 | f32_mant;
+    let shift = (134 - f32_exp) as u32; // in 22..=24
+    let sub = sig >> shift;
+    let half = 1u32 << (shift - 1);
+    let rem = sig & ((1u32 << shift) - 1);
+    let round_up = rem > half || (rem == half && (sub & 1) == 1);
+    sign | ((sub + u32::from(round_up)) as u8)
+}
+
+/// Encode `f32` weights into FP8 E4M3FN (`F8_E4M3`) bytes with finite saturation at `±448.0`.
+pub fn quantize_f8_e4m3(weights: &[f32]) -> Vec<u8> {
+    weights.iter().map(|&w| f32_to_f8_e4m3(w)).collect()
+}
+
+/// Decode FP8 E4M3FN (`F8_E4M3`) bytes back to `f32`.
+pub fn dequantize_f8_e4m3(bytes: &[u8]) -> Vec<f32> {
+    bytes.iter().map(|&b| f8_e4m3_to_f32(b)).collect()
+}
+
+/// Encode `f32` weights into FP8 E5M2 (`F8_E5M2`) bytes (max finite `±57344.0`, IEEE Inf/NaN).
+pub fn quantize_f8_e5m2(weights: &[f32]) -> Vec<u8> {
+    weights.iter().map(|&w| f32_to_f8_e5m2(w)).collect()
+}
+
+/// Decode FP8 E5M2 (`F8_E5M2`) bytes back to `f32`.
+pub fn dequantize_f8_e5m2(bytes: &[u8]) -> Vec<f32> {
+    bytes.iter().map(|&b| f8_e5m2_to_f32(b)).collect()
 }
 
 /// Quantize `weights` to signed `i8` using per-tensor or per-channel (row-wise) scales.
@@ -724,5 +853,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_f8_e4m3_exhaustive_256_byte_roundtrip() {
+        use crate::safetensors::{decode_f32, DType};
+
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let decoded = decode_f32(&DType::F8E4M3, "e4m3_all", &all_bytes).unwrap();
+        let reencoded = quantize_f8_e4m3(&decoded);
+
+        for byte in 0u8..=255u8 {
+            let idx = usize::from(byte);
+            assert_eq!(
+                reencoded[idx], byte,
+                "E4M3 round-trip mismatch for byte 0x{byte:02x} (decoded={})",
+                decoded[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn test_f8_e5m2_exhaustive_256_byte_roundtrip() {
+        use crate::safetensors::{decode_f32, DType};
+
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let decoded = decode_f32(&DType::F8E5M2, "e5m2_all", &all_bytes).unwrap();
+        let reencoded = quantize_f8_e5m2(&decoded);
+
+        for byte in 0u8..=255u8 {
+            let idx = usize::from(byte);
+            let exp = (byte >> 2) & 0x1F;
+            let mant = byte & 0x03;
+            if exp == 31 && mant != 0 {
+                // Any NaN payload canonicalizes to quiet NaN preserving sign (0x7E / 0xFE).
+                assert_eq!(
+                    reencoded[idx],
+                    (byte & 0x80) | 0x7E,
+                    "E5M2 NaN mismatch for byte 0x{byte:02x}"
+                );
+                assert!(decoded[idx].is_nan());
+            } else {
+                assert_eq!(
+                    reencoded[idx], byte,
+                    "E5M2 round-trip mismatch for byte 0x{byte:02x} (decoded={})",
+                    decoded[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_f8_e4m3_edge_cases_and_saturation() {
+        let inputs = [
+            0.0_f32,
+            -0.0_f32,
+            2f32.powi(-11),                               // underflows to +0.0
+            -2f32.powi(-11),                              // underflows to -0.0
+            2f32.powi(-10), // exact tie between 0 (even) and 2^-9 -> +0.0
+            f32::from_bits(2f32.powi(-10).to_bits() + 1), // smallest f32 > 2^-10 -> 0x01
+            2f32.powi(-9),  // smallest subnormal -> 0x01
+            7.0 * 2f32.powi(-9), // largest subnormal -> 0x07
+            7.5 * 2f32.powi(-9), // subnormal-to-normal RNE carry -> 0x08 (2^-6)
+            2f32.powi(-6),  // smallest normal -> 0x08
+            1.0_f32,        // 0x38
+            -2.0_f32,       // 0xC0
+            448.0_f32,      // max finite -> 0x7E
+            -448.0_f32,     // min finite -> 0xFE
+            448.5_f32,      // saturates -> 0x7E
+            1_000_000.0_f32, // saturates -> 0x7E
+            -1_000_000.0_f32, // saturates -> 0xFE
+            f32::INFINITY,  // saturates -> 0x7E
+            f32::NEG_INFINITY, // saturates -> 0xFE
+            f32::NAN.copysign(1.0), // +NaN -> 0x7F
+            f32::NAN.copysign(-1.0), // -NaN -> 0xFF
+        ];
+        let expected = [
+            0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x01, 0x07, 0x08, 0x08, 0x38, 0xC0, 0x7E, 0xFE,
+            0x7E, 0x7E, 0xFE, 0x7E, 0xFE, 0x7F, 0xFF,
+        ];
+        assert_eq!(quantize_f8_e4m3(&inputs), expected);
+    }
+
+    #[test]
+    fn test_f8_e5m2_edge_cases_and_overflow_to_inf() {
+        let inputs = [
+            0.0_f32,
+            -0.0_f32,
+            2f32.powi(-18),                               // underflows to +0.0
+            -2f32.powi(-18),                              // underflows to -0.0
+            2f32.powi(-17), // exact tie between 0 (even) and 2^-16 -> +0.0
+            f32::from_bits(2f32.powi(-17).to_bits() + 1), // > 2^-17 -> 0x01
+            2f32.powi(-16), // smallest subnormal -> 0x01
+            3.0 * 2f32.powi(-16), // largest subnormal -> 0x03
+            3.5 * 2f32.powi(-16), // subnormal-to-normal RNE carry -> 0x04 (2^-14)
+            2f32.powi(-14), // smallest normal -> 0x04
+            1.0_f32,        // 0x3C
+            -2.0_f32,       // 0xC0
+            57344.0_f32,    // max finite -> 0x7B
+            -57344.0_f32,   // min finite -> 0xFB
+            61439.0_f32,    // below midpoint 61440 -> 0x7B
+            61440.0_f32,    // midpoint rounds to even -> +Inf (0x7C)
+            -61440.0_f32,   // midpoint rounds to even -> -Inf (0xFC)
+            100_000.0_f32,  // overflow -> +Inf (0x7C)
+            -100_000.0_f32, // overflow -> -Inf (0xFC)
+            f32::INFINITY,  // +Inf -> 0x7C
+            f32::NEG_INFINITY, // -Inf -> 0xFC
+            f32::NAN.copysign(1.0), // +NaN -> 0x7E
+            f32::NAN.copysign(-1.0), // -NaN -> 0xFE
+        ];
+        let expected = [
+            0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x01, 0x03, 0x04, 0x04, 0x3C, 0xC0, 0x7B, 0xFB,
+            0x7B, 0x7C, 0xFC, 0x7C, 0xFC, 0x7C, 0xFC, 0x7E, 0xFE,
+        ];
+        assert_eq!(quantize_f8_e5m2(&inputs), expected);
     }
 }

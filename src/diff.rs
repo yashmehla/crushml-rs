@@ -1,10 +1,12 @@
-//! Compare checkpoint tensors by name, independent of file order.
+//! Compare the tensors of two checkpoints or ONNX models by name, independent of file order.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
 
+use crate::engine::is_onnx_path;
+use crate::onnx::{read_model_file, read_tensors, ModelTensor, ModelTensorData};
 use crate::quantize::{cosine_terms, max_abs_diff, rmse, sqnr_db};
 use crate::safetensors::{read_safetensors, DType, TensorData};
 
@@ -26,7 +28,20 @@ pub struct TensorDiff {
 }
 
 /// Return one row per tensor in the union of the two checkpoints, sorted by name.
+///
+/// Both inputs have to be `.onnx` models or both `.safetensors` checkpoints.
 pub fn diff_checkpoints(baseline: &Path, candidate: &Path) -> Result<Vec<TensorDiff>, String> {
+    match (is_onnx_path(baseline), is_onnx_path(candidate)) {
+        (true, true) => return diff_onnx(baseline, candidate),
+        (false, false) => {}
+        _ => {
+            return Err(format!(
+                "Cannot compare {} with {}: an .onnx model can only be compared with another .onnx model",
+                baseline.display(),
+                candidate.display()
+            ))
+        }
+    }
     let baseline = read_safetensors(baseline).map_err(|e| format!("Baseline: {e}"))?;
     let candidate = read_safetensors(candidate).map_err(|e| format!("Candidate: {e}"))?;
     let mut pairs: BTreeMap<&str, (Option<&TensorData>, Option<&TensorData>)> = BTreeMap::new();
@@ -40,6 +55,52 @@ pub fn diff_checkpoints(baseline: &Path, candidate: &Path) -> Result<Vec<TensorD
         .into_iter()
         .map(|(name, (a, b))| compare_tensor(name, a, b))
         .collect())
+}
+
+fn diff_onnx(baseline: &Path, candidate: &Path) -> Result<Vec<TensorDiff>, String> {
+    let read = |path: &Path| read_model_file(path).and_then(|model| read_tensors(&model));
+    let baseline = read(baseline).map_err(|e| format!("Baseline: {e}"))?;
+    let candidate = read(candidate).map_err(|e| format!("Candidate: {e}"))?;
+    let mut pairs: BTreeMap<&str, (Option<&ModelTensor>, Option<&ModelTensor>)> = BTreeMap::new();
+    for tensor in &baseline {
+        pairs.entry(&tensor.name).or_default().0 = Some(tensor);
+    }
+    for tensor in &candidate {
+        pairs.entry(&tensor.name).or_default().1 = Some(tensor);
+    }
+    Ok(pairs
+        .into_iter()
+        .map(|(name, (a, b))| {
+            let side = |t: &ModelTensor| (t.stored_type, t.stored_bytes);
+            let values = a.zip(b).map(|(a, b)| compare_onnx_values(a, b));
+            diff_row(name, a.map(side), b.map(side), values)
+        })
+        .collect())
+}
+
+fn compare_onnx_values(a: &ModelTensor, b: &ModelTensor) -> Result<Comparison, &'static str> {
+    if a.dims != b.dims {
+        return Err("shape mismatch");
+    }
+    let same_type = a.stored_type == b.stored_type;
+    match (&a.data, &b.data) {
+        (ModelTensorData::Values(x), ModelTensorData::Values(y)) => {
+            let mut comparison = compare_values(x, y)?;
+            // Equal decoded values can still be stored differently.
+            if let Comparison::Float { exact_match, .. } = &mut comparison {
+                *exact_match &= same_type;
+            }
+            Ok(comparison)
+        }
+        (ModelTensorData::Opaque(x), ModelTensorData::Opaque(y)) if same_type => {
+            Ok(Comparison::NonFloat {
+                max_diff: None,
+                exact_match: x == y,
+            })
+        }
+        (ModelTensorData::Opaque(_), _) => Err("unsupported baseline dtype"),
+        _ => Err("unsupported candidate dtype"),
+    }
 }
 
 enum Comparison {
@@ -57,6 +118,18 @@ enum Comparison {
 }
 
 fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) -> TensorDiff {
+    let side = |t: &TensorData| (t.dtype.as_str(), t.raw.len());
+    let values = a.zip(b).map(|(a, b)| compare_values(a, b));
+    diff_row(name, a.map(side), b.map(side), values)
+}
+
+/// Build a row from the dtype and size of each side and, if both exist, their values.
+fn diff_row(
+    name: &str,
+    a: Option<(&'static str, usize)>,
+    b: Option<(&'static str, usize)>,
+    values: Option<Result<Comparison, &'static str>>,
+) -> TensorDiff {
     let mut row = TensorDiff {
         name: name.to_owned(),
         status: match (a, b) {
@@ -64,10 +137,11 @@ fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) ->
             (_, None) => "missing_in_candidate",
             _ => "matched",
         },
-        baseline_dtype: a.map(|t| t.dtype.as_str()),
-        candidate_dtype: b.map(|t| t.dtype.as_str()),
-        dtype_changed: a.zip(b).map(|(a, b)| a.dtype != b.dtype),
-        size_delta_bytes: b.map_or(0, |t| t.raw.len() as i64) - a.map_or(0, |t| t.raw.len() as i64),
+        baseline_dtype: a.map(|(dtype, _)| dtype),
+        candidate_dtype: b.map(|(dtype, _)| dtype),
+        dtype_changed: a.zip(b).map(|(a, b)| a.0 != b.0),
+        size_delta_bytes: b.map_or(0, |(_, size)| size as i64)
+            - a.map_or(0, |(_, size)| size as i64),
         cosine_similarity: None,
         max_abs_diff: None,
         sqnr_db: None,
@@ -75,8 +149,8 @@ fn compare_tensor(name: &str, a: Option<&TensorData>, b: Option<&TensorData>) ->
         exact_match: None,
         reason: None,
     };
-    if let (Some(a), Some(b)) = (a, b) {
-        match compare_values(a, b) {
+    if let Some(values) = values {
+        match values {
             Ok(Comparison::Float {
                 cosine,
                 max_diff,
