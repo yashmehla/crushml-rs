@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::gguf_quant::{quantize_q4_0, quantize_q4_1, quantize_q8_0, quantize_q8_1};
+use crate::gguf_quant::{
+    quantize_q4_0, quantize_q4_1, quantize_q5_0, quantize_q8_0, quantize_q8_1,
+};
 use crate::safetensors::{DType, TensorData};
 
 const ALIGNMENT: usize = 32;
@@ -11,6 +13,7 @@ const ALIGNMENT: usize = 32;
 pub enum GgufQuantization {
     Q4_0,
     Q4_1,
+    Q5_0,
     Q8_0,
     /// Intermediate GGML dot-product format (type ID 9); not a standard
     /// llama.cpp stored model weight format.
@@ -99,6 +102,7 @@ fn encode_tensor(
         match quantization {
             GgufQuantization::Q4_0 => (2, quantize_q4_0(&weights)?),
             GgufQuantization::Q4_1 => (3, quantize_q4_1(&weights)?),
+            GgufQuantization::Q5_0 => (6, quantize_q5_0(&weights)?),
             GgufQuantization::Q8_0 => (8, quantize_q8_0(&weights)?),
             GgufQuantization::Q8_1 => (9, quantize_q8_1(&weights)?),
         }
@@ -207,6 +211,7 @@ mod tests {
 
         let q4 = encode_tensor(&tensor, GgufQuantization::Q4_0).unwrap();
         let q4_1 = encode_tensor(&tensor, GgufQuantization::Q4_1).unwrap();
+        let q5 = encode_tensor(&tensor, GgufQuantization::Q5_0).unwrap();
         let q8 = encode_tensor(&tensor, GgufQuantization::Q8_0).unwrap();
         let q8_1 = encode_tensor(&tensor, GgufQuantization::Q8_1).unwrap();
 
@@ -214,6 +219,8 @@ mod tests {
         assert_eq!(q4.data.len(), 36);
         assert_eq!(q4_1.type_id, 3);
         assert_eq!(q4_1.data.len(), 40);
+        assert_eq!(q5.type_id, 6);
+        assert_eq!(q5.data.len(), 44);
         assert_eq!(q8.type_id, 8);
         assert_eq!(q8.data.len(), 68);
         assert_eq!(q8_1.type_id, 9);
@@ -241,6 +248,7 @@ mod tests {
         for quantization in [
             GgufQuantization::Q4_0,
             GgufQuantization::Q4_1,
+            GgufQuantization::Q5_0,
             GgufQuantization::Q8_0,
             GgufQuantization::Q8_1,
         ] {

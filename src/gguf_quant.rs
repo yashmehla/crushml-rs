@@ -103,6 +103,51 @@ pub fn quantize_q4_1(weights: &[f32]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+/// Encode complete GGML Q5_0 blocks (type ID 6): FP16 scale `d`, `u32` of high
+/// bits `qh`, and 16 packed bytes of low nibbles. Bit `i` of `qh` is the fifth bit
+/// of value `i`.
+///
+/// Follows GGML [`quantize_row_q5_0_ref`](https://github.com/ggml-org/llama.cpp/blob/1eaa3059aaa0c7d61c950bf6a35657cec2582816/ggml/src/ggml-quants.c)
+/// (`llama.cpp` commit `1eaa3059aaa0c7d61c950bf6a35657cec2582816`). Invalid inputs
+/// and unrepresentable scales are rejected, as in [`quantize_q4_0`].
+pub fn quantize_q5_0(weights: &[f32]) -> Result<Vec<u8>, String> {
+    validate_weights(weights)?;
+
+    let mut output = Vec::with_capacity(weights.len() / BLOCK_SIZE * 22);
+
+    for block in weights.chunks_exact(BLOCK_SIZE) {
+        let mut extreme = 0.0_f32;
+
+        for &value in block {
+            if value.abs() > extreme.abs() {
+                extreme = value;
+            }
+        }
+
+        let scale = extreme / -16.0;
+        output.extend_from_slice(&encode_scale(scale, extreme != 0.0)?);
+
+        let inverse = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+
+        let mut high_bits = 0_u32;
+        let mut nibbles = [0_u8; 16];
+
+        for index in 0..16 {
+            let low = (block[index] * inverse + 16.5).clamp(0.0, 31.0) as u8;
+            let high = (block[index + 16] * inverse + 16.5).clamp(0.0, 31.0) as u8;
+
+            nibbles[index] = (low & 0x0F) | (high << 4);
+            high_bits |= u32::from(low >> 4) << index;
+            high_bits |= u32::from(high >> 4) << (index + 16);
+        }
+
+        output.extend_from_slice(&high_bits.to_le_bytes());
+        output.extend_from_slice(&nibbles);
+    }
+
+    Ok(output)
+}
+
 /// Encode complete GGML Q8_0 blocks: FP16 scale and 32 signed bytes.
 pub fn quantize_q8_0(weights: &[f32]) -> Result<Vec<u8>, String> {
     validate_weights(weights)?;
@@ -195,6 +240,51 @@ mod tests {
         assert_eq!(bytes[2], 0xf0);
         assert_eq!(bytes[3], 0x6b);
         assert_eq!(&bytes[4..], &[0x88; 14]);
+    }
+
+    #[test]
+    fn q5_0_reference_blocks() {
+        // Expected bytes from compiling the logic of GGML `quantize_row_q5_0_ref`:
+        // https://github.com/ggml-org/llama.cpp/blob/1eaa3059aaa0c7d61c950bf6a35657cec2582816/ggml/src/ggml-quants.c
+        // The first extreme is -16, so d = 1.0 and the later +16 clamps to 31.
+        let mut known = [0.0_f32; 32];
+        known[0] = -16.0;
+        known[1] = 15.0;
+        known[2] = 1.0;
+        known[3] = -1.0;
+        known[16] = 16.0;
+        known[17] = -0.5;
+        known[18] = 0.49;
+        known[19] = 0.5;
+        known[31] = -15.0;
+
+        assert_eq!(
+            quantize_q5_0(&known).unwrap(),
+            vec![
+                0x00, 0x3c, 0xf6, 0xff, 0xff, 0x7f, 0xf0, 0x0f, 0x01, 0x1f, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+            ]
+        );
+
+        // Two blocks: 10.0 + i * 0.25, then -12.0 + (i - 32) * 0.5.
+        let multi: Vec<f32> = (0..64)
+            .map(|i| {
+                if i < 32 {
+                    10.0 + i as f32 * 0.25
+                } else {
+                    -12.0 + (i - 32) as f32 * 0.5
+                }
+            })
+            .collect();
+        assert_eq!(
+            quantize_q5_0(&multi).unwrap(),
+            vec![
+                0x70, 0xbc, 0x00, 0x00, 0x00, 0x00, 0x37, 0x37, 0x37, 0x36, 0x26, 0x26, 0x26, 0x25,
+                0x25, 0x15, 0x15, 0x15, 0x14, 0x04, 0x04, 0x04, 0x00, 0x3a, 0x00, 0x00, 0x00, 0xff,
+                0xb0, 0xb1, 0xc1, 0xd2, 0xd3, 0xe3, 0xf4, 0xf5, 0x05, 0x16, 0x17, 0x27, 0x38, 0x39,
+                0x49, 0x5a
+            ]
+        );
     }
 
     #[test]
@@ -312,9 +402,14 @@ mod tests {
 
         let q4 = quantize_q4_0(&weights).unwrap();
         let q4_1 = quantize_q4_1(&weights).unwrap();
+        let q5 = quantize_q5_0(&weights).unwrap();
         let q8 = quantize_q8_0(&weights).unwrap();
         let q8_1 = quantize_q8_1(&weights).unwrap();
 
+        // Every value is stored as 16: high bits all set, low nibbles zero.
+        assert_eq!(f16::from_le_bytes([q5[0], q5[1]]).to_f32(), 0.0);
+        assert_eq!(&q5[2..6], &[0xff; 4]);
+        assert_eq!(&q5[6..], &[0; 16]);
         assert_eq!(f16::from_le_bytes([q4[0], q4[1]]).to_f32(), 0.0);
         assert_eq!(&q4[2..], &[0x88; 16]);
         assert_eq!(q4_1, vec![0; 20]);
@@ -446,6 +541,7 @@ mod tests {
         ] {
             assert!(quantize_q4_0(&weights).is_err());
             assert!(quantize_q4_1(&weights).is_err());
+            assert!(quantize_q5_0(&weights).is_err());
             assert!(quantize_q8_0(&weights).is_err());
             assert!(quantize_q8_1(&weights).is_err());
         }

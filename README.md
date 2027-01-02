@@ -359,10 +359,10 @@ path is accepted (`run`, `run --format gguf` and `diff`):
 Export SafeTensors weights using Q4_0 and Q8_0 by default, or choose which encodings to compare.
 
     crushml run model.safetensors --format gguf
-    crushml run model.safetensors --format gguf --gguf-types q4_0,q4_1,q8_0,q8_1
+    crushml run model.safetensors --format gguf --gguf-types q4_0,q4_1,q5_0,q8_0,q8_1
     crushml run --demo --format gguf --gguf-types q8_0,q4_1 --json
 
-Pass one or more of `q4_0`, `q4_1`, `q8_0`, and `q8_1` in the order you want them reported. Empty, unknown, or duplicate entries cause the command to exit before writing files.
+Pass one or more of `q4_0`, `q4_1`, `q5_0`, `q8_0`, and `q8_1` in the order you want them reported. Empty, unknown, or duplicate entries cause the command to exit before writing files.
 
 `Q8_1` is an intermediate GGML dot-product format. For fidelity checks, `crushml` reconstructs its elements as `q * d` and reports `cosine_similarity` and `max_abs_diff` for each file.
 
