@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::dequant::dequantize_safetensors;
 use crushml::engine::{
-    run_crush, run_crush_mmap, CrushConfig, CrushResult, INT4_BLOCK_SIZE, INT4_SHAPES_METADATA_KEY,
-    KEEP_FP16_METADATA_KEY,
+    allocate_mixed_precision_budget, run_crush, run_crush_mmap, AllocPrecision, CrushConfig,
+    CrushResult, MixedPrecisionPlan, TensorBudgetProfile, INT4_BLOCK_SIZE,
+    INT4_SHAPES_METADATA_KEY, KEEP_FP16_METADATA_KEY,
 };
 use crushml::quantize::{
     active_simd_backend, cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed,
@@ -4316,4 +4317,126 @@ fn test_cli_inspect_sort_and_top() {
         assert_eq!(bad.status.code(), Some(2), "args={args:?}");
         assert!(bad.stdout.is_empty(), "args={args:?}");
     }
+}
+
+#[test]
+fn test_mixed_precision_budget_beats_uniform_on_heterogeneous_tensors() {
+    let n = 1024usize;
+    let outlier_weights: Vec<f32> = (0..n)
+        .map(|i| {
+            if i % 32 == 0 {
+                12.0
+            } else if i % 32 == 1 {
+                -9.5
+            } else {
+                ((i as f32) * 0.17).sin() * 0.05
+            }
+        })
+        .collect();
+    let uniform_mlp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.23).cos() * 0.08).collect();
+    let smooth_up: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).cos() * 0.08).collect();
+    let smooth_proj: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin() * 0.08).collect();
+
+    let sse = |orig: &[f32], recon: &[f32]| -> f64 {
+        orig.iter()
+            .zip(recon.iter())
+            .map(|(&a, &b)| {
+                let d = (a as f64) - (b as f64);
+                d * d
+            })
+            .sum()
+    };
+
+    let build_profile = |name: &str, vals: &[f32]| -> TensorBudgetProfile {
+        let q4 = quantize_int4_packed(vals, INT4_BLOCK_SIZE);
+        let r4 = dequantize_int4_packed(&q4, INT4_BLOCK_SIZE);
+        let b4 = (q4.packed.len() + q4.scales.len() * 4) as u64;
+
+        let q8 = quantize_int8_symmetric(vals, &[n], false);
+        let r8 = dequantize_int8(&q8, &[n]);
+        let b8 = (q8.data.len() + q8.scales.len() * 4) as u64;
+
+        let q16 = quantize_fp16_bytes(vals);
+        let r16 = dequantize_fp16_bytes(&q16);
+        let b16 = q16.len() as u64;
+
+        TensorBudgetProfile {
+            name: name.to_string(),
+            bytes_by_precision: [b4, b8, b16],
+            error_by_precision: [sse(vals, &r4), sse(vals, &r8), sse(vals, &r16)],
+        }
+    };
+
+    let profiles = vec![
+        build_profile("attn.outlier_proj", &outlier_weights),
+        build_profile("mlp.gate", &uniform_mlp),
+        build_profile("mlp.up", &smooth_up),
+        build_profile("mlp.down", &smooth_proj),
+    ];
+
+    let uniform_int4_error: f64 = profiles.iter().map(|p| p.error_by_precision[0]).sum();
+    let uniform_int8_bytes: u64 = profiles.iter().map(|p| p.bytes_by_precision[1]).sum();
+    let uniform_int8_error: f64 = profiles.iter().map(|p| p.error_by_precision[1]).sum();
+
+    let plan = allocate_mixed_precision_budget(&profiles, uniform_int8_bytes).unwrap();
+    assert!(!plan.saturated);
+    assert!(plan.total_bytes <= uniform_int8_bytes);
+    assert!(
+        plan.total_error < uniform_int4_error,
+        "mixed plan error {} must beat uniform INT4 {}",
+        plan.total_error,
+        uniform_int4_error
+    );
+    assert!(
+        plan.total_error < uniform_int8_error,
+        "mixed plan error {} must beat uniform INT8 {} at the same {} byte budget",
+        plan.total_error,
+        uniform_int8_error,
+        uniform_int8_bytes
+    );
+
+    let outlier_alloc = plan
+        .allocations
+        .iter()
+        .find(|a| a.name == "attn.outlier_proj")
+        .unwrap();
+    assert_eq!(outlier_alloc.precision, AllocPrecision::Fp16);
+
+    // JSON round-trip preserves the plan fields within floating-point tolerance.
+    let json = serde_json::to_string(&plan).unwrap();
+    let decoded: MixedPrecisionPlan = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.target_bytes, plan.target_bytes);
+    assert_eq!(decoded.total_bytes, plan.total_bytes);
+    assert_eq!(decoded.saturated, plan.saturated);
+    assert!((decoded.total_error - plan.total_error).abs() < 1e-12);
+    assert_eq!(decoded.allocations.len(), plan.allocations.len());
+    for (a, b) in decoded.allocations.iter().zip(plan.allocations.iter()) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.precision, b.precision);
+        assert_eq!(a.bytes, b.bytes);
+        assert!((a.error - b.error).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn test_mixed_precision_budget_direct_int4_to_fp16_upgrade() {
+    let profiles = vec![
+        TensorBudgetProfile {
+            name: "non_monotonic".into(),
+            bytes_by_precision: [100, 200, 400],
+            // INT8 is worse than INT4, so the allocator must skip INT8 and jump to FP16.
+            error_by_precision: [10.0, 12.0, 0.2],
+        },
+        TensorBudgetProfile {
+            name: "stable".into(),
+            bytes_by_precision: [100, 200, 400],
+            error_by_precision: [1.0, 0.8, 0.6],
+        },
+    ];
+
+    let plan = allocate_mixed_precision_budget(&profiles, 500).unwrap();
+    assert_eq!(plan.total_bytes, 500);
+    assert_eq!(plan.allocations[0].precision, AllocPrecision::Fp16);
+    assert_eq!(plan.allocations[1].precision, AllocPrecision::Int4);
+    assert!(!plan.saturated);
 }

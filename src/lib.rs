@@ -26,4 +26,7 @@ pub mod gguf;
 pub mod gguf_quant;
 pub mod hf;
 
-pub use engine::{run_crush, run_crush_mmap, CrushConfig, CrushResult, VariantReport};
+pub use engine::{
+    allocate_mixed_precision_budget, run_crush, run_crush_mmap, AllocPrecision, CrushConfig,
+    CrushResult, MixedPrecisionPlan, TensorAllocation, TensorBudgetProfile, VariantReport,
+};

@@ -1744,11 +1744,232 @@ pub fn run_gguf_export_with_types(
     export
 }
 
+/// Precision levels selectable by [`allocate_mixed_precision_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AllocPrecision {
+    Int4,
+    Int8,
+    Fp16,
+}
+
+impl AllocPrecision {
+    /// Lowercase precision identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AllocPrecision::Int4 => "int4",
+            AllocPrecision::Int8 => "int8",
+            AllocPrecision::Fp16 => "fp16",
+        }
+    }
+
+    const ALL: [AllocPrecision; 3] = [
+        AllocPrecision::Int4,
+        AllocPrecision::Int8,
+        AllocPrecision::Fp16,
+    ];
+}
+
+/// Per-tensor size and reconstruction error profile for [`allocate_mixed_precision_budget`].
+///
+/// Arrays are ordered `[INT4, INT8, FP16]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TensorBudgetProfile {
+    pub name: String,
+    pub bytes_by_precision: [u64; 3],
+    pub error_by_precision: [f64; 3],
+}
+
+/// One tensor's assigned precision in a [`MixedPrecisionPlan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TensorAllocation {
+    pub name: String,
+    pub precision: AllocPrecision,
+    pub bytes: u64,
+    pub error: f64,
+}
+
+/// Output plan returned by [`allocate_mixed_precision_budget`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MixedPrecisionPlan {
+    pub target_bytes: u64,
+    pub total_bytes: u64,
+    pub total_error: f64,
+    /// `true` when every tensor is assigned `FP16` (including empty input or surplus budget).
+    pub saturated: bool,
+    pub allocations: Vec<TensorAllocation>,
+}
+
+/// Assign each tensor `INT4`, `INT8`, or `FP16` under a byte budget using greedy
+/// marginal-error-per-byte upgrades starting from all-`INT4`.
+///
+/// - Rejects empty tensor names, non-finite/negative errors, decreasing byte sizes
+///   across `[INT4, INT8, FP16]`, arithmetic overflow, and infeasible budgets smaller
+///   than the all-`INT4` floor.
+/// - Saturates at all-`FP16` (`saturated = true`) when `target_bytes` meets or exceeds
+///   the all-`FP16` total size.
+/// - Evaluates both one-step (`INT4 -> INT8`, `INT8 -> FP16`) and direct (`INT4 -> FP16`)
+///   upgrades with deterministic tie-breaking (efficiency desc, error drop desc, byte
+///   cost asc, name asc, target precision asc).
+pub fn allocate_mixed_precision_budget(
+    profiles: &[TensorBudgetProfile],
+    target_bytes: u64,
+) -> Result<MixedPrecisionPlan, String> {
+    if profiles.is_empty() {
+        return Ok(MixedPrecisionPlan {
+            target_bytes,
+            total_bytes: 0,
+            total_error: 0.0,
+            saturated: true,
+            allocations: Vec::new(),
+        });
+    }
+
+    let mut min_bytes = 0u64;
+    let mut max_bytes = 0u64;
+    for profile in profiles {
+        if profile.name.trim().is_empty() {
+            return Err("Tensor name must not be empty".into());
+        }
+        let [b4, b8, b16] = profile.bytes_by_precision;
+        if b4 > b8 || b8 > b16 {
+            return Err(format!(
+                "Tensor '{}' must have non-decreasing byte sizes [INT4, INT8, FP16], got [{b4}, {b8}, {b16}]",
+                profile.name
+            ));
+        }
+        for (prec, &err) in AllocPrecision::ALL
+            .iter()
+            .zip(profile.error_by_precision.iter())
+        {
+            if !err.is_finite() || err < 0.0 {
+                return Err(format!(
+                    "Tensor '{}' has invalid {} error {err} (must be finite and >= 0)",
+                    profile.name,
+                    prec.as_str()
+                ));
+            }
+        }
+        min_bytes = min_bytes
+            .checked_add(b4)
+            .ok_or_else(|| "Total all-INT4 byte size overflows u64".to_string())?;
+        max_bytes = max_bytes
+            .checked_add(b16)
+            .ok_or_else(|| "Total all-FP16 byte size overflows u64".to_string())?;
+    }
+
+    if target_bytes < min_bytes {
+        return Err(format!(
+            "Target budget {target_bytes} bytes is below minimum all-INT4 size of {min_bytes} bytes"
+        ));
+    }
+
+    let mut levels = if target_bytes >= max_bytes {
+        vec![2usize; profiles.len()]
+    } else {
+        vec![0usize; profiles.len()]
+    };
+    let mut total_bytes = if target_bytes >= max_bytes {
+        max_bytes
+    } else {
+        min_bytes
+    };
+
+    if target_bytes < max_bytes {
+        loop {
+            let remaining = target_bytes - total_bytes;
+            let mut best: Option<(usize, usize, u64, f64, f64)> = None;
+            // Tuple: (tensor_idx, next_level, delta_bytes, delta_error, gain_per_byte)
+            for (idx, profile) in profiles.iter().enumerate() {
+                let cur = levels[idx];
+                if cur == 2 {
+                    continue;
+                }
+                let cur_bytes = profile.bytes_by_precision[cur];
+                let cur_err = profile.error_by_precision[cur];
+                for next in (cur + 1)..=2 {
+                    let next_bytes = profile.bytes_by_precision[next];
+                    let delta_bytes = next_bytes - cur_bytes;
+                    if delta_bytes > remaining {
+                        continue;
+                    }
+                    let delta_err = cur_err - profile.error_by_precision[next];
+                    if delta_err <= 0.0 {
+                        continue;
+                    }
+                    let gain = if delta_bytes == 0 {
+                        f64::INFINITY
+                    } else {
+                        delta_err / (delta_bytes as f64)
+                    };
+                    let replace = match best {
+                        None => true,
+                        Some((b_idx, b_next, b_dbytes, b_derr, b_gain)) => {
+                            match gain.total_cmp(&b_gain) {
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Less => false,
+                                std::cmp::Ordering::Equal => match delta_err.total_cmp(&b_derr) {
+                                    std::cmp::Ordering::Greater => true,
+                                    std::cmp::Ordering::Less => false,
+                                    std::cmp::Ordering::Equal => match delta_bytes.cmp(&b_dbytes) {
+                                        std::cmp::Ordering::Less => true,
+                                        std::cmp::Ordering::Greater => false,
+                                        std::cmp::Ordering::Equal => {
+                                            match profile.name.cmp(&profiles[b_idx].name) {
+                                                std::cmp::Ordering::Less => true,
+                                                std::cmp::Ordering::Greater => false,
+                                                std::cmp::Ordering::Equal => next < b_next,
+                                            }
+                                        }
+                                    },
+                                },
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some((idx, next, delta_bytes, delta_err, gain));
+                    }
+                }
+            }
+
+            let Some((idx, next, delta_bytes, _, _)) = best else {
+                break;
+            };
+            levels[idx] = next;
+            total_bytes += delta_bytes;
+        }
+    }
+
+    let mut total_error = 0.0;
+    let mut allocations = Vec::with_capacity(profiles.len());
+    for (profile, &level) in profiles.iter().zip(levels.iter()) {
+        let bytes = profile.bytes_by_precision[level];
+        let error = profile.error_by_precision[level];
+        total_error += error;
+        allocations.push(TensorAllocation {
+            name: profile.name.clone(),
+            precision: AllocPrecision::ALL[level],
+            bytes,
+            error,
+        });
+    }
+    let saturated = levels.iter().all(|&level| level == 2);
+
+    Ok(MixedPrecisionPlan {
+        target_bytes,
+        total_bytes,
+        total_error,
+        saturated,
+        allocations,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        create_run_dir, format_bytes_kb, format_params, is_kept_fp16, lexical_normalize,
-        normalize_keep_fp16, normalize_path, parse_keep_fp16, write_new_file,
+        allocate_mixed_precision_budget, create_run_dir, format_bytes_kb, format_params,
+        is_kept_fp16, lexical_normalize, normalize_keep_fp16, normalize_path, parse_keep_fp16,
+        write_new_file, AllocPrecision, TensorBudgetProfile,
     };
     use std::fs;
     use std::path::Path;
@@ -1846,5 +2067,127 @@ mod tests {
             &patterns
         ));
         assert!(!is_kept_fp16("head.weight", &[]));
+    }
+
+    #[test]
+    fn test_allocate_mixed_precision_budget_edge_cases() {
+        let empty = allocate_mixed_precision_budget(&[], 1024).unwrap();
+        assert_eq!(empty.total_bytes, 0);
+        assert_eq!(empty.total_error, 0.0);
+        assert!(empty.saturated);
+        assert!(empty.allocations.is_empty());
+
+        let profiles = vec![
+            TensorBudgetProfile {
+                name: "sensitive".into(),
+                bytes_by_precision: [100, 200, 400],
+                error_by_precision: [10.0, 2.0, 0.1],
+            },
+            TensorBudgetProfile {
+                name: "robust".into(),
+                bytes_by_precision: [100, 200, 400],
+                error_by_precision: [0.5, 0.2, 0.05],
+            },
+        ];
+
+        // Infeasible below all-INT4 floor (200).
+        let err = allocate_mixed_precision_budget(&profiles, 199).unwrap_err();
+        assert!(err.contains("200"));
+
+        // Exact floor assigns all INT4.
+        let floor = allocate_mixed_precision_budget(&profiles, 200).unwrap();
+        assert!(!floor.saturated);
+        assert_eq!(floor.total_bytes, 200);
+        assert!(floor
+            .allocations
+            .iter()
+            .all(|a| a.precision == AllocPrecision::Int4));
+
+        // Surplus above all-FP16 (800) saturates to FP16.
+        let surplus = allocate_mixed_precision_budget(&profiles, 1200).unwrap();
+        assert!(surplus.saturated);
+        assert_eq!(surplus.total_bytes, 800);
+        assert!(surplus
+            .allocations
+            .iter()
+            .all(|a| a.precision == AllocPrecision::Fp16));
+
+        // Invalid inputs.
+        assert!(allocate_mixed_precision_budget(
+            &[TensorBudgetProfile {
+                name: "  ".into(),
+                bytes_by_precision: [1, 2, 4],
+                error_by_precision: [1.0, 0.5, 0.1],
+            }],
+            10,
+        )
+        .is_err());
+        assert!(allocate_mixed_precision_budget(
+            &[TensorBudgetProfile {
+                name: "bad_bytes".into(),
+                bytes_by_precision: [10, 5, 20],
+                error_by_precision: [1.0, 0.5, 0.1],
+            }],
+            100,
+        )
+        .is_err());
+        assert!(allocate_mixed_precision_budget(
+            &[TensorBudgetProfile {
+                name: "bad_err".into(),
+                bytes_by_precision: [10, 20, 40],
+                error_by_precision: [f64::NAN, 0.5, 0.1],
+            }],
+            100,
+        )
+        .is_err());
+        assert!(allocate_mixed_precision_budget(
+            &[TensorBudgetProfile {
+                name: "neg_err".into(),
+                bytes_by_precision: [10, 20, 40],
+                error_by_precision: [1.0, -0.1, 0.0],
+            }],
+            100,
+        )
+        .is_err());
+        assert!(allocate_mixed_precision_budget(
+            &[
+                TensorBudgetProfile {
+                    name: "a".into(),
+                    bytes_by_precision: [u64::MAX, u64::MAX, u64::MAX],
+                    error_by_precision: [1.0, 0.5, 0.1],
+                },
+                TensorBudgetProfile {
+                    name: "b".into(),
+                    bytes_by_precision: [1, 1, 1],
+                    error_by_precision: [1.0, 0.5, 0.1],
+                },
+            ],
+            u64::MAX,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_allocate_mixed_precision_budget_zero_delta_and_ties() {
+        let tied = vec![
+            TensorBudgetProfile {
+                name: "z_tensor".into(),
+                bytes_by_precision: [100, 100, 200], // free INT4->INT8 upgrade!
+                error_by_precision: [2.0, 1.0, 0.5],
+            },
+            TensorBudgetProfile {
+                name: "a_tensor".into(),
+                bytes_by_precision: [100, 100, 200],
+                error_by_precision: [2.0, 1.0, 0.5],
+            },
+        ];
+        // Both free upgrades execute even before spending budget on FP16;
+        // then deterministic name tie-breaking picks a_tensor for FP16.
+        let plan = allocate_mixed_precision_budget(&tied, 300).unwrap();
+        assert_eq!(plan.total_bytes, 300);
+        assert_eq!(plan.allocations[0].name, "z_tensor");
+        assert_eq!(plan.allocations[0].precision, AllocPrecision::Int8);
+        assert_eq!(plan.allocations[1].name, "a_tensor");
+        assert_eq!(plan.allocations[1].precision, AllocPrecision::Fp16);
     }
 }
