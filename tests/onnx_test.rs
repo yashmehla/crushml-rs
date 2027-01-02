@@ -527,6 +527,11 @@ fn run_reports_metrics_that_match_the_written_models() {
         }
         assert!((v.cosine_sim - dot / (a.sqrt() * b.sqrt())).abs() < 2e-6);
         assert!((v.max_abs_diff - max).abs() < 2e-6);
+
+        // The baseline is the input file, which the run doesn't write.
+        let digest = (v.variant != "fp32_baseline")
+            .then(|| crushml::sha256::file_sha256_hex(Path::new(&v.artifact)).unwrap());
+        assert_eq!(v.sha256, digest, "{}", v.variant);
     }
     let ts = fs::read_to_string(&result.ts_snippet_path).unwrap();
     assert!(ts.contains(".onnx") && !ts.contains(".onnx.onnx"));

@@ -23,6 +23,7 @@ use crate::quantize::{
 use crate::safetensors::{
     decode_f32, CheckpointReader, DType, SafetensorsWriter, TensorData, TensorInfo,
 };
+use crate::sha256::file_sha256_hex;
 
 /// Configuration for a `crushml` quantization sweep.
 #[derive(Debug, Clone)]
@@ -76,6 +77,10 @@ pub struct VariantReport {
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub artifact: String,
+    /// SHA-256 of the written artifact as lowercase hex. Absent for a baseline that is
+    /// the input file itself, and in older reports.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 /// Full output summary for a compression run.
@@ -1158,6 +1163,7 @@ fn run_crush_with_source(
     // before finalizing outputs or writing snippet/report/results files.
     let baseline_size_bytes = source.size_bytes()?;
     drop(source);
+    let written: Vec<bool> = writers.iter().map(Option::is_some).collect();
     let sizes = writers
         .into_iter()
         .map(|writer| match writer {
@@ -1165,6 +1171,11 @@ fn run_crush_with_source(
             None => Ok(baseline_size_bytes),
         })
         .collect::<Result<Vec<u64>, String>>()?;
+    let digests = paths
+        .par_iter()
+        .zip(&written)
+        .map(|(path, &written)| written.then(|| file_sha256_hex(path)).transpose())
+        .collect::<Result<Vec<Option<String>>, String>>()?;
 
     let fp32_bytes = sizes[FP32];
     let baseline_kb = round2(fp32_bytes as f64 / 1024.0);
@@ -1232,6 +1243,7 @@ fn run_crush_with_source(
             p50_ms: p50,
             p95_ms: p95,
             artifact: artifact_path.display().to_string(),
+            sha256: digests[variant].clone(),
         });
     }
 
@@ -1529,6 +1541,7 @@ fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, Stri
             p50_ms: round4(times[LATENCY_RUNS / 2]),
             p95_ms: round4(times[LATENCY_RUNS - 1]),
             artifact: artifact.display().to_string(),
+            sha256: precision.map(|_| file_sha256_hex(&artifact)).transpose()?,
         });
     }
 
