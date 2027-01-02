@@ -26,6 +26,7 @@ pub struct CrushConfig {
     pub output_dir: PathBuf,
     pub max_cosine_drop: f64,
     pub int4_clip_search: bool,
+    pub int4_block_size: usize,
     pub demo: bool,
     pub seed: u64,
 }
@@ -37,6 +38,7 @@ impl Default for CrushConfig {
             output_dir: PathBuf::from(".crushml"),
             max_cosine_drop: 0.015,
             int4_clip_search: false,
+            int4_block_size: INT4_BLOCK_SIZE,
             demo: false,
             seed: 42,
         }
@@ -75,6 +77,9 @@ pub struct CrushResult {
     /// Worker count of the Rayon pool used for this run; absent in older reports.
     #[serde(default)]
     pub rayon_threads: Option<usize>,
+    /// Block size used for packed INT4 quantization; absent in older reports.
+    #[serde(default)]
+    pub int4_block_size: Option<usize>,
     pub tensor_count: usize,
     pub total_params: usize,
     pub recommended_variant: String,
@@ -150,7 +155,18 @@ impl TensorSource {
     }
 }
 
-const INT4_BLOCK_SIZE: usize = 32;
+pub const INT4_BLOCK_SIZE: usize = 32;
+
+/// Validate that a packed INT4 block size is a power of two and at least 8.
+pub fn validate_int4_block_size(block_size: usize) -> Result<(), String> {
+    if block_size >= 8 && block_size.is_power_of_two() {
+        Ok(())
+    } else {
+        Err(format!(
+            "--block-size must be a power of two >= 8 (got {block_size})"
+        ))
+    }
+}
 const LATENCY_RUNS: usize = 12;
 
 /// Positions of each variant in the per-variant arrays.
@@ -188,7 +204,7 @@ fn int8_scale_count(shape: &[usize], per_channel: bool) -> usize {
 }
 
 /// The tensors a variant's file will hold for one floating-point input tensor.
-fn declare_outputs(variant: usize, t: &TensorInfo) -> Vec<TensorInfo> {
+fn declare_outputs(variant: usize, t: &TensorInfo, int4_block_size: usize) -> Vec<TensorInfo> {
     let n = t.byte_len / element_size(&t.dtype);
     let data = |dtype: DType, bytes: usize| TensorInfo::new(&t.name, dtype, t.shape.clone(), bytes);
     let scale = |count: usize| {
@@ -208,7 +224,7 @@ fn declare_outputs(variant: usize, t: &TensorInfo) -> Vec<TensorInfo> {
             let packed = n.div_ceil(2);
             vec![
                 TensorInfo::new(&t.name, DType::U8, vec![packed], packed),
-                scale(n.div_ceil(INT4_BLOCK_SIZE)),
+                scale(n.div_ceil(int4_block_size)),
             ]
         }
     }
@@ -573,6 +589,8 @@ fn run_crush_with_source(
     baseline_model_path: Option<PathBuf>,
     mut source: TensorSource,
 ) -> Result<CrushResult, String> {
+    let int4_block_size = config.int4_block_size;
+    validate_int4_block_size(int4_block_size)?;
     let (run_id, run_dir) = create_run_dir(&config.output_dir)?;
     let run_dir = normalize_path(&run_dir);
 
@@ -620,7 +638,7 @@ fn run_crush_with_source(
         }
         let mut declared: Vec<TensorInfo> = floats
             .iter()
-            .flat_map(|&i| declare_outputs(variant, &infos[i]))
+            .flat_map(|&i| declare_outputs(variant, &infos[i], int4_block_size))
             .collect();
         declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
         let mut metadata = base_metadata.clone();
@@ -699,7 +717,7 @@ fn run_crush_with_source(
         // Packed INT4 (2 weights per byte)
         let q4 = quantize_int4_packed_with_clip_search(
             &values,
-            INT4_BLOCK_SIZE,
+            int4_block_size,
             config.int4_clip_search,
         );
         if let Some(writer) = writers[INT4].as_mut() {
@@ -714,7 +732,7 @@ fn run_crush_with_source(
             dequantize_fp16_bytes(&fp16),
             int8_tensor,
             int8_channel,
-            dequantize_int4_packed(&q4, INT4_BLOCK_SIZE),
+            dequantize_int4_packed(&q4, int4_block_size),
         ];
         for (d, r) in drift.iter_mut().zip(recon.iter()) {
             d.add(&values, r);
@@ -901,6 +919,7 @@ fn run_crush_with_source(
         source_model: source_label,
         backend: "rust-safetensors".to_string(),
         rayon_threads: Some(rayon::current_num_threads()),
+        int4_block_size: Some(int4_block_size),
         tensor_count: infos.len(),
         total_params,
         recommended_variant: best.variant.clone(),

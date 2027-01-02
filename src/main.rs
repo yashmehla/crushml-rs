@@ -11,7 +11,8 @@ use crushml::codegen::{
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::diff_checkpoints;
 use crushml::engine::{
-    format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export, CrushConfig,
+    format_bytes_kb, format_params, run_crush, run_crush_mmap, run_gguf_export,
+    validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
 };
 use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
@@ -100,6 +101,9 @@ enum Commands {
         /// Search INT4 per-block clipping ratios (0.85, 0.90, 0.95, 1.0) to minimize MSE.
         #[arg(long)]
         int4_clip_search: bool,
+        /// Block size for packed INT4 quantization (power of two >= 8).
+        #[arg(long, default_value_t = INT4_BLOCK_SIZE)]
+        block_size: usize,
         /// Run a built-in zero-setup quantization benchmark.
         #[arg(long)]
         demo: bool,
@@ -405,6 +409,7 @@ fn main() {
             format,
             max_drop,
             int4_clip_search,
+            block_size,
             demo,
             threads,
             mmap,
@@ -430,11 +435,16 @@ fn main() {
                 eprintln!("Error: --threads must be at least 1");
                 process::exit(2);
             }
+            if let Err(e) = validate_int4_block_size(block_size) {
+                eprintln!("Error: {e}");
+                process::exit(2);
+            }
             let cfg = CrushConfig {
                 model_path,
                 output_dir: output,
                 max_cosine_drop: max_drop,
                 int4_clip_search,
+                int4_block_size: block_size,
                 demo,
                 seed: 42,
             };
@@ -456,6 +466,11 @@ fn main() {
 
                 if mmap {
                     eprintln!("Error: --mmap is only supported for the safetensors sweep");
+                    process::exit(2);
+                }
+
+                if block_size != INT4_BLOCK_SIZE {
+                    eprintln!("Error: --block-size is only supported for the safetensors sweep");
                     process::exit(2);
                 }
 
