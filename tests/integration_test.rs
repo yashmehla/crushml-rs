@@ -708,13 +708,9 @@ fn test_diff_marks_incomparable_tensors_and_keeps_comparing() {
 
 #[test]
 fn test_diff_distinguishes_undefined_metrics_from_zero() {
-    let mut partial = TensorData::from_f32("partial", vec![1], &[1.0]);
-    partial.raw.push(0);
     let tensors = [
         TensorData::from_f32("empty", vec![0], &[]),
         TensorData::from_f32("nan", vec![1], &[f32::NAN]),
-        partial,
-        TensorData::from_f32("short", vec![2], &[1.0]),
         TensorData::from_f32("zero", vec![1], &[0.0]),
     ];
     let output = run_diff(&tensors, &tensors, true);
@@ -724,10 +720,31 @@ fn test_diff_distinguishes_undefined_metrics_from_zero() {
         assert!(row["cosine_similarity"].is_null());
         assert!(row["reason"].is_string());
     }
-    for row in &rows[..4] {
+    for row in &rows[..2] {
         assert!(row["max_abs_diff"].is_null());
     }
-    assert_eq!(rows[4]["max_abs_diff"], 0.0);
+    assert_eq!(rows[2]["max_abs_diff"], 0.0);
+
+    let mut partial = TensorData::from_f32("partial", vec![1], &[1.0]);
+    partial.raw.push(0);
+    let short = TensorData::from_f32("short", vec![2], &[1.0]);
+    let dir = TempDir::new("crushml_diff_bad_len");
+    for (name, bad) in [("partial", partial), ("short", short)] {
+        let path = dir.path().join(format!("{name}.safetensors"));
+        write_safetensors(&path, &[bad], None).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .arg("diff")
+            .arg(&path)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "expected failure for {name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Shape byte count mismatch"),
+            "unexpected stderr for {name}: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -2774,7 +2791,9 @@ fn test_safetensors_rejects_overlapping_offsets_and_allows_adjacent_empty() {
         write_raw_safetensors(&path, header, &[0u8; 16]);
         let stream_err = SafetensorsReader::open(&path).err().unwrap();
         // SAFETY: Private test file is not modified while opening the mmap.
-        let mmap_err = unsafe { SafetensorsReader::open_mmap(&path) }.err().unwrap();
+        let mmap_err = unsafe { SafetensorsReader::open_mmap(&path) }
+            .err()
+            .unwrap();
         assert_eq!(stream_err, mmap_err, "mismatch on {name}");
         assert!(
             stream_err.contains("Overlapping data_offsets"),

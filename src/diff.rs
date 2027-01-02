@@ -205,3 +205,22 @@ fn compare_values(a: &TensorData, b: &TensorData) -> Result<Comparison, &'static
         exact_match: a.dtype == b.dtype && a.raw == b.raw,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_tensor_rejects_mismatched_raw_lengths() {
+        let mut partial = TensorData::from_f32("partial", vec![1], &[1.0]);
+        partial.raw.push(0);
+        let short = TensorData::from_f32("short", vec![2], &[1.0]);
+
+        for tensor in [partial, short] {
+            let row = compare_tensor(&tensor.name, Some(&tensor), Some(&tensor));
+            assert!(row.cosine_similarity.is_none());
+            assert!(row.max_abs_diff.is_none());
+            assert_eq!(row.reason, Some("data length does not match shape"));
+        }
+    }
+}
