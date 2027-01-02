@@ -290,34 +290,63 @@ impl BertEmbeddingModel {
         variant: EvalVariant,
         eval_cfg: &EvalConfig,
     ) -> Result<EmbeddingBatch, String> {
-        validate_int4_block_size(eval_cfg.int4_block_size)?;
-        if eval_cfg.batch_size == Some(0) {
-            return Err("batch_size must be at least 1".to_string());
-        }
+        validate_embed_config(eval_cfg)?;
 
         if texts.is_empty() {
-            return Ok(EmbeddingBatch {
-                evaluation_mode: EVALUATION_MODE.to_string(),
-                variant,
-                pooling: eval_cfg.pooling,
-                normalized: eval_cfg.normalize,
-                dim: self.config.hidden_size,
-                embeddings: Vec::new(),
-            });
+            return Ok(self.embedding_batch(variant, eval_cfg, Vec::new()));
         }
 
-        let tensors = self.build_variant_tensors(variant, eval_cfg.int4_block_size)?;
+        let model = self.build_variant_model(variant, eval_cfg.int4_block_size)?;
+        self.embed_with(&model, texts, variant, eval_cfg)
+    }
+
+    /// Embed the corpus and then the queries with one shared model, so the weights
+    /// are only prepared once. The model is freed when this returns.
+    fn embed_pair(
+        &self,
+        corpus: &[String],
+        queries: &[String],
+        variant: EvalVariant,
+        eval_cfg: &EvalConfig,
+    ) -> Result<(EmbeddingBatch, EmbeddingBatch), String> {
+        validate_embed_config(eval_cfg)?;
+
+        let model = self.build_variant_model(variant, eval_cfg.int4_block_size)?;
+        let corpus = self.embed_with(&model, corpus, variant, eval_cfg)?;
+        let queries = self.embed_with(&model, queries, variant, eval_cfg)?;
+        Ok((corpus, queries))
+    }
+
+    /// Quantize, dequantize and load the weights for `variant` into a `BertModel`.
+    fn build_variant_model(
+        &self,
+        variant: EvalVariant,
+        int4_block_size: usize,
+    ) -> Result<BertModel, String> {
+        #[cfg(test)]
+        tests::record_model_build(variant);
+
+        let tensors = self.build_variant_tensors(variant, int4_block_size)?;
         let vb = VarBuilder::from_tensors(tensors, CandleDType::F32, &self.device);
-        let model = BertModel::load(vb, &self.config).map_err(|e| {
+        BertModel::load(vb, &self.config).map_err(|e| {
             format!(
                 "Failed to construct BertModel for {}: {e}",
                 variant.as_str()
             )
-        })?;
+        })
+    }
 
+    /// Run `texts` through an already built `variant` model.
+    fn embed_with<S: AsRef<str>>(
+        &self,
+        model: &BertModel,
+        texts: &[S],
+        variant: EvalVariant,
+        eval_cfg: &EvalConfig,
+    ) -> Result<EmbeddingBatch, String> {
         // Reuse the loaded model across chunks. Each chunk is padded only to its
         // own longest sequence, and extending in order preserves input indices.
-        let batch_size = eval_cfg.batch_size.unwrap_or(texts.len());
+        let batch_size = eval_cfg.batch_size.unwrap_or(texts.len()).max(1);
         let mut embeddings = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(batch_size) {
             let (input_ids, token_type_ids, attention_mask) =
@@ -340,14 +369,23 @@ impl BertEmbeddingModel {
             embeddings.extend(rows);
         }
 
-        Ok(EmbeddingBatch {
+        Ok(self.embedding_batch(variant, eval_cfg, embeddings))
+    }
+
+    fn embedding_batch(
+        &self,
+        variant: EvalVariant,
+        eval_cfg: &EvalConfig,
+        embeddings: Vec<Vec<f32>>,
+    ) -> EmbeddingBatch {
+        EmbeddingBatch {
             evaluation_mode: EVALUATION_MODE.to_string(),
             variant,
             pooling: eval_cfg.pooling,
             normalized: eval_cfg.normalize,
             dim: self.config.hidden_size,
             embeddings,
-        })
+        }
     }
 
     /// Generate embeddings for the FP32 baseline and all four quantized variants.
@@ -483,6 +521,14 @@ pub fn l2_normalize_rows(embeddings: &Tensor) -> Result<Tensor, String> {
     embeddings
         .broadcast_div(&norms)
         .map_err(|e| format!("Failed to L2-normalize embeddings: {e}"))
+}
+
+fn validate_embed_config(eval_cfg: &EvalConfig) -> Result<(), String> {
+    validate_int4_block_size(eval_cfg.int4_block_size)?;
+    if eval_cfg.batch_size == Some(0) {
+        return Err("batch_size must be at least 1".to_string());
+    }
+    Ok(())
 }
 
 fn resolve_checkpoint_path(model_dir: &Path) -> Result<PathBuf, String> {
@@ -814,8 +860,8 @@ pub fn evaluate_retrieval(
     let k = DEFAULT_TOP_K.min(corpus.len());
     let metric_label = format!("recall@{k}");
 
-    let fp32_corpus = model.embed(corpus, EvalVariant::Fp32, config)?;
-    let fp32_queries = model.embed(queries, EvalVariant::Fp32, config)?;
+    let (fp32_corpus, fp32_queries) =
+        model.embed_pair(corpus, queries, EvalVariant::Fp32, config)?;
     let fp32_rankings: Vec<Vec<RankedDoc>> = fp32_queries
         .embeddings
         .iter()
@@ -841,8 +887,7 @@ pub fn evaluate_retrieval(
         let variant_rankings = if variant == EvalVariant::Fp32 {
             fp32_rankings.clone()
         } else {
-            let var_corpus = model.embed(corpus, variant, config)?;
-            let var_queries = model.embed(queries, variant, config)?;
+            let (var_corpus, var_queries) = model.embed_pair(corpus, queries, variant, config)?;
             var_queries
                 .embeddings
                 .iter()
@@ -895,6 +940,20 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        // Per thread, so tests running in parallel do not see each other's builds.
+        static MODEL_BUILDS: std::cell::RefCell<Vec<EvalVariant>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_model_build(variant: EvalVariant) {
+        MODEL_BUILDS.with(|builds| builds.borrow_mut().push(variant));
+    }
+
+    fn take_model_builds() -> Vec<EvalVariant> {
+        MODEL_BUILDS.with(|builds| builds.take())
+    }
 
     fn temp_fixture_dir(label: &str) -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1351,6 +1410,84 @@ mod tests {
         assert!(model
             .embed(&["hello"], EvalVariant::Int4Packed, &bad_cfg)
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evaluate_retrieval_builds_each_variant_model_once() {
+        let dir = create_single_file_fixture("build-once");
+        let corpus = ["hello world", "rust quantization", "fast bert model"].map(String::from);
+        let queries = ["rust", "bert model"].map(String::from);
+        let cfg = EvalConfig::default();
+
+        take_model_builds();
+        evaluate_retrieval(&dir, &corpus, &queries, None, &cfg, None).unwrap();
+        assert_eq!(take_model_builds(), EvalVariant::ALL.to_vec());
+
+        evaluate_retrieval(&dir, &corpus, &queries, Some(EvalVariant::Fp32), &cfg, None).unwrap();
+        assert_eq!(take_model_builds(), vec![EvalVariant::Fp32]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_pair_is_bit_identical_to_two_embed_calls() {
+        let dir = create_single_file_fixture("pair");
+        let model = BertEmbeddingModel::from_dir(&dir).unwrap();
+        let corpus = [
+            "hello world",
+            "fast rust quantization embedding search",
+            "bert",
+        ]
+        .map(String::from);
+        let queries = ["cosine eval", "model"].map(String::from);
+        let bits = |batch: &EmbeddingBatch| -> Vec<Vec<u32>> {
+            batch
+                .embeddings
+                .iter()
+                .map(|row| row.iter().map(|v| v.to_bits()).collect())
+                .collect()
+        };
+
+        for pooling in [PoolingStrategy::Mean, PoolingStrategy::Cls] {
+            for batch_size in [None, Some(2)] {
+                for variant in EvalVariant::ALL {
+                    let cfg = EvalConfig {
+                        pooling,
+                        batch_size,
+                        ..EvalConfig::default()
+                    };
+                    let (pair_corpus, pair_queries) =
+                        model.embed_pair(&corpus, &queries, variant, &cfg).unwrap();
+                    let corpus_alone = model.embed(&corpus, variant, &cfg).unwrap();
+                    let queries_alone = model.embed(&queries, variant, &cfg).unwrap();
+                    assert_eq!(bits(&pair_corpus), bits(&corpus_alone));
+                    assert_eq!(bits(&pair_queries), bits(&queries_alone));
+                }
+            }
+        }
+
+        // Bad settings fail with the same message on both paths.
+        let defaults = EvalConfig::default;
+        for cfg in [
+            EvalConfig {
+                int4_block_size: 12,
+                ..defaults()
+            },
+            EvalConfig {
+                batch_size: Some(0),
+                ..defaults()
+            },
+            EvalConfig {
+                max_length: Some(0),
+                ..defaults()
+            },
+        ] {
+            let pair = model.embed_pair(&corpus, &queries, EvalVariant::Int4Packed, &cfg);
+            let single = model.embed(&corpus, EvalVariant::Int4Packed, &cfg);
+            assert_eq!(pair.unwrap_err(), single.unwrap_err());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
