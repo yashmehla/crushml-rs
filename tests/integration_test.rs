@@ -10,8 +10,9 @@ use crushml::engine::{
     INT4_SHAPES_METADATA_KEY, KEEP_FP16_METADATA_KEY,
 };
 use crushml::quantize::{
-    active_simd_backend, cosine_similarity, dequantize_fp16_bytes, dequantize_int4_packed,
-    dequantize_int8, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse,
+    active_simd_backend, cosine_similarity, dequantize_f8_e4m3, dequantize_f8_e5m2,
+    dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, quantize_f8_e4m3,
+    quantize_f8_e5m2, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric, rmse,
     sqnr_db,
 };
 use crushml::safetensors::{
@@ -4439,4 +4440,120 @@ fn test_mixed_precision_budget_direct_int4_to_fp16_upgrade() {
     assert_eq!(plan.allocations[0].precision, AllocPrecision::Fp16);
     assert_eq!(plan.allocations[1].precision, AllocPrecision::Int4);
     assert!(!plan.saturated);
+}
+
+#[test]
+fn test_fp8_e4m3_and_e5m2_encode_roundtrip_via_safetensors() {
+    let dir = TempDir::new("crushml_fp8_encode");
+    let path = dir.path().join("fp8_encoded.safetensors");
+
+    let e4m3_inputs = [
+        0.0_f32,
+        -0.0_f32,
+        2f32.powi(-9),
+        1.0_f32,
+        -2.0_f32,
+        448.0_f32,
+        -448.0_f32,
+        1000.0_f32,
+        -1000.0_f32,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN.copysign(1.0),
+        f32::NAN.copysign(-1.0),
+    ];
+    let e4m3_bytes = quantize_f8_e4m3(&e4m3_inputs);
+    assert_eq!(
+        e4m3_bytes,
+        vec![0x00, 0x80, 0x01, 0x38, 0xC0, 0x7E, 0xFE, 0x7E, 0xFE, 0x7E, 0xFE, 0x7F, 0xFF]
+    );
+
+    let e5m2_inputs = [
+        0.0_f32,
+        -0.0_f32,
+        2f32.powi(-16),
+        1.0_f32,
+        -2.0_f32,
+        57344.0_f32,
+        -57344.0_f32,
+        100_000.0_f32,
+        -100_000.0_f32,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN.copysign(1.0),
+        f32::NAN.copysign(-1.0),
+    ];
+    let e5m2_bytes = quantize_f8_e5m2(&e5m2_inputs);
+    assert_eq!(
+        e5m2_bytes,
+        vec![0x00, 0x80, 0x01, 0x3C, 0xC0, 0x7B, 0xFB, 0x7C, 0xFC, 0x7C, 0xFC, 0x7E, 0xFE]
+    );
+
+    let tensors = [
+        TensorData {
+            name: "e4m3".into(),
+            dtype: DType::F8E4M3,
+            shape: vec![e4m3_bytes.len()],
+            raw: e4m3_bytes.clone(),
+        },
+        TensorData {
+            name: "e5m2".into(),
+            dtype: DType::F8E5M2,
+            shape: vec![e5m2_bytes.len()],
+            raw: e5m2_bytes.clone(),
+        },
+    ];
+    write_safetensors(&path, &tensors, None).unwrap();
+    let loaded = read_safetensors(&path).unwrap();
+
+    let e4m3_decoded = loaded[0].to_f32().unwrap();
+    assert_eq!(e4m3_decoded[0].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(e4m3_decoded[1].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(e4m3_decoded[2], 2f32.powi(-9));
+    assert_eq!(e4m3_decoded[3], 1.0);
+    assert_eq!(e4m3_decoded[4], -2.0);
+    assert_eq!(e4m3_decoded[5], 448.0);
+    assert_eq!(e4m3_decoded[6], -448.0);
+    assert_eq!(e4m3_decoded[7], 448.0);
+    assert_eq!(e4m3_decoded[8], -448.0);
+    assert_eq!(e4m3_decoded[9], 448.0);
+    assert_eq!(e4m3_decoded[10], -448.0);
+    assert!(e4m3_decoded[11].is_nan() && e4m3_decoded[11].is_sign_positive());
+    assert!(e4m3_decoded[12].is_nan() && e4m3_decoded[12].is_sign_negative());
+    assert_eq!(
+        dequantize_f8_e4m3(&e4m3_bytes)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        e4m3_decoded.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    let e5m2_decoded = loaded[1].to_f32().unwrap();
+    assert_eq!(e5m2_decoded[0].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(e5m2_decoded[1].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(e5m2_decoded[2], 2f32.powi(-16));
+    assert_eq!(e5m2_decoded[3], 1.0);
+    assert_eq!(e5m2_decoded[4], -2.0);
+    assert_eq!(e5m2_decoded[5], 57344.0);
+    assert_eq!(e5m2_decoded[6], -57344.0);
+    assert_eq!(e5m2_decoded[7], f32::INFINITY);
+    assert_eq!(e5m2_decoded[8], f32::NEG_INFINITY);
+    assert_eq!(e5m2_decoded[9], f32::INFINITY);
+    assert_eq!(e5m2_decoded[10], f32::NEG_INFINITY);
+    assert!(e5m2_decoded[11].is_nan() && e5m2_decoded[11].is_sign_positive());
+    assert!(e5m2_decoded[12].is_nan() && e5m2_decoded[12].is_sign_negative());
+    assert_eq!(
+        dequantize_f8_e5m2(&e5m2_bytes)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        e5m2_decoded.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Realistic weight vector round-trip preserves high cosine similarity.
+    let weights: Vec<f32> = (0..256).map(|i| ((i as f32) - 128.0) * 0.031).collect();
+    let r_e4m3 = dequantize_f8_e4m3(&quantize_f8_e4m3(&weights));
+    let r_e5m2 = dequantize_f8_e5m2(&quantize_f8_e5m2(&weights));
+    assert!(cosine_similarity(&weights, &r_e4m3) > 0.998);
+    assert!(cosine_similarity(&weights, &r_e5m2) > 0.994);
 }

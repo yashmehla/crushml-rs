@@ -4,6 +4,8 @@
 
 ### Added
 - Read `F8_E4M3` and `F8_E5M2` tensors from `.safetensors` files and decode them to `f32`. The quantization sweep copies them through unchanged.
+- `crushml diff` compares two `.onnx` models initializer by initializer. Weights written by `crushml run` are matched with the originals by name and compared by their decoded values.
+- `crushml run` and `crushml diff` include `.onnx` weights in `Constant` nodes and in the subgraphs of `If`, `Loop` and `Scan`.
 
 ## [0.1.1] - 2026-12-30
 

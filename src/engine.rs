@@ -1416,7 +1416,7 @@ fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, Stri
         .filter_map(|t| Some((t.name.as_str(), t.values.as_deref()?)))
         .collect();
     if weights.is_empty() {
-        return Err("The model has no quantizable weight initializers.".into());
+        return Err("The model has no quantizable weights.".into());
     }
 
     let (run_id, run_dir) = create_run_dir(&config.output_dir)?;
@@ -1605,6 +1605,7 @@ fn gguf_quantization_spec(quantization: GgufQuantization) -> (&'static str, &'st
     match quantization {
         GgufQuantization::Q4_0 => ("model_q4_0.gguf", "Q4_0"),
         GgufQuantization::Q4_1 => ("model_q4_1.gguf", "Q4_1"),
+        GgufQuantization::Q5_0 => ("model_q5_0.gguf", "Q5_0"),
         GgufQuantization::Q8_0 => ("model_q8_0.gguf", "Q8_0"),
         GgufQuantization::Q8_1 => ("model_q8_1.gguf", "Q8_1"),
     }
@@ -1626,13 +1627,14 @@ fn validate_gguf_quantizations(quantizations: &[GgufQuantization]) -> Result<(),
     Ok(())
 }
 
-/// Parse a comma-separated list of GGUF quantization types (`q4_0`, `q4_1`, `q8_0`, `q8_1`).
+/// Parse a comma-separated list of GGUF quantization types (`q4_0`, `q4_1`, `q5_0`, `q8_0`,
+/// `q8_1`).
 ///
 /// Preserves the caller's explicit order and rejects empty input, empty entries, unknown
 /// type names, and duplicates.
 pub fn parse_gguf_types(raw: &str) -> Result<Vec<GgufQuantization>, String> {
     if raw.trim().is_empty() {
-        return Err("--gguf-types must not be empty; expected q4_0, q4_1, q8_0, q8_1".into());
+        return Err("--gguf-types must not be empty; expected q4_0, q4_1, q5_0, q8_0, q8_1".into());
     }
 
     let mut selected = Vec::new();
@@ -1644,11 +1646,12 @@ pub fn parse_gguf_types(raw: &str) -> Result<Vec<GgufQuantization>, String> {
         let quantization = match token {
             "q4_0" => GgufQuantization::Q4_0,
             "q4_1" => GgufQuantization::Q4_1,
+            "q5_0" => GgufQuantization::Q5_0,
             "q8_0" => GgufQuantization::Q8_0,
             "q8_1" => GgufQuantization::Q8_1,
             other => {
                 return Err(format!(
-                    "Invalid GGUF type '{other}'; expected one of: q4_0, q4_1, q8_0, q8_1"
+                    "Invalid GGUF type '{other}'; expected one of: q4_0, q4_1, q5_0, q8_0, q8_1"
                 ));
             }
         };

@@ -124,7 +124,7 @@ enum Commands {
         /// Output artifact format.
         #[arg(long, value_enum, default_value = "safetensors")]
         format: ExportFormat,
-        /// Comma-separated GGUF quantization types to export (q4_0, q4_1, q8_0, q8_1; requires --format gguf).
+        /// Comma-separated GGUF quantization types to export (q4_0, q4_1, q5_0, q8_0, q8_1; requires --format gguf).
         #[arg(long, value_name = "TYPES")]
         gguf_types: Option<String>,
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
@@ -210,11 +210,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Compare two .safetensors checkpoints tensor by tensor.
+    /// Compare two .safetensors checkpoints or two .onnx models tensor by tensor.
     Diff {
-        /// Original .safetensors checkpoint.
+        /// Original .safetensors checkpoint or .onnx model.
         baseline: PathBuf,
-        /// Checkpoint to compare against the baseline.
+        /// Checkpoint or model to compare against the baseline. It must have the same format.
         candidate: PathBuf,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
@@ -277,6 +277,9 @@ enum Commands {
         /// Maximum number of texts per embedding batch (default: all texts).
         #[arg(long, value_parser = parse_batch_size, allow_hyphen_values = true)]
         batch_size: Option<usize>,
+        /// Use MSE-optimal clipping search when quantizing the int4_packed variant.
+        #[arg(long)]
+        int4_clip_search: bool,
         /// Emit machine-readable JSON to stdout.
         #[arg(long)]
         json: bool,
@@ -1337,12 +1340,21 @@ fn main() {
             min_recall,
             pooling,
             batch_size,
+            int4_clip_search,
             json,
         } => {
             #[cfg(not(feature = "eval"))]
             {
                 let _ = (
-                    model_dir, corpus, queries, variant, min_recall, pooling, batch_size, json,
+                    model_dir,
+                    corpus,
+                    queries,
+                    variant,
+                    min_recall,
+                    pooling,
+                    batch_size,
+                    int4_clip_search,
+                    json,
                 );
                 eprintln!(
                     "Error: `crushml eval` requires the optional `eval` feature. Rebuild with `cargo build --features eval` or run `cargo run --features eval -- eval <MODEL_DIR> --corpus <CORPUS_TXT> --queries <QUERIES_TXT>`."
@@ -1397,6 +1409,7 @@ fn main() {
                 let config = EvalConfig {
                     pooling: pooling_strategy,
                     batch_size,
+                    int4_clip_search,
                     ..EvalConfig::default()
                 };
                 let report = match evaluate_retrieval(

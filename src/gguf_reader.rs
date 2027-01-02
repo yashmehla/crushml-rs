@@ -17,12 +17,14 @@ const MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
 const MAX_DIMS: u32 = 4;
 
-/// Values per `Q4_0`, `Q4_1`, `Q8_0`, or `Q8_1` block.
+/// Values per `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, or `Q8_1` block.
 pub const BLOCK_LEN: usize = 32;
 /// An `f16` scale followed by 32 packed nibbles.
 const Q4_0_BLOCK_BYTES: usize = 18;
 /// An `f16` scale, an `f16` minimum offset, and 32 packed nibbles.
 const Q4_1_BLOCK_BYTES: usize = 20;
+/// An `f16` scale, a `u32` of high bits, and 32 packed low nibbles.
+const Q5_0_BLOCK_BYTES: usize = 22;
 /// An `f16` scale followed by 32 signed bytes.
 const Q8_0_BLOCK_BYTES: usize = 34;
 /// An `f16` scale, an `f16` weighted sum (`d * sum(qs)`), and 32 signed bytes.
@@ -53,6 +55,8 @@ pub enum GgufType {
     Q4_0,
     /// 32-value blocks of 4-bit unsigned values with one scale and minimum offset each.
     Q4_1,
+    /// 32-value blocks of 5-bit values with one scale each.
+    Q5_0,
     /// 32-value blocks of 8-bit values with one scale each.
     Q8_0,
     /// 32-value blocks of 8-bit signed values with a scale and precomputed weighted sum.
@@ -72,6 +76,7 @@ impl GgufType {
             1 => Self::Plain(DType::F16),
             2 => Self::Q4_0,
             3 => Self::Q4_1,
+            6 => Self::Q5_0,
             8 => Self::Q8_0,
             9 => Self::Q8_1,
             24 => Self::Plain(DType::I8),
@@ -89,6 +94,7 @@ impl GgufType {
         match self {
             Self::Q4_0 => (BLOCK_LEN, Q4_0_BLOCK_BYTES),
             Self::Q4_1 => (BLOCK_LEN, Q4_1_BLOCK_BYTES),
+            Self::Q5_0 => (BLOCK_LEN, Q5_0_BLOCK_BYTES),
             Self::Q8_0 => (BLOCK_LEN, Q8_0_BLOCK_BYTES),
             Self::Q8_1 => (BLOCK_LEN, Q8_1_BLOCK_BYTES),
             Self::Plain(dtype) => {
@@ -117,11 +123,12 @@ pub struct GgufTensor {
 }
 
 impl GgufTensor {
-    /// Decode the tensor to `f32`, dequantizing `Q4_0`, `Q4_1`, `Q8_0`, and `Q8_1` blocks.
+    /// Decode the tensor to `f32`, dequantizing `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, and `Q8_1` blocks.
     pub fn to_f32(&self) -> Result<Vec<f32>, String> {
         match &self.dtype {
             GgufType::Q4_0 => Ok(dequantize_q4_0(&self.raw)),
             GgufType::Q4_1 => Ok(dequantize_q4_1(&self.raw)),
+            GgufType::Q5_0 => Ok(dequantize_q5_0(&self.raw)),
             GgufType::Q8_0 => Ok(dequantize_q8_0(&self.raw)),
             GgufType::Q8_1 => Ok(dequantize_q8_1(&self.raw)),
             GgufType::Plain(dtype) => TensorData {
@@ -210,12 +217,34 @@ pub fn dequantize_q4_1(raw: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Dequantize `Q5_0` blocks as `(q - 16) * d`.
+///
+/// Follows GGML [`dequantize_row_q5_0`](https://github.com/ggml-org/llama.cpp/blob/1eaa3059aaa0c7d61c950bf6a35657cec2582816/ggml/src/ggml-quants.c):
+/// low nibbles hold the first 16 values, high nibbles the last 16, and bit `i` of
+/// the `u32` is the fifth bit of value `i`.
+/// Trailing bytes that do not fill a block are ignored.
+pub fn dequantize_q5_0(raw: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(raw.len() / Q5_0_BLOCK_BYTES * BLOCK_LEN);
+    for block in raw.chunks_exact(Q5_0_BLOCK_BYTES) {
+        let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let high_bits = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+        let value = |nibble: u8, index: usize| {
+            let high_bit = ((high_bits >> index) & 1) as u8;
+            (f32::from(nibble | (high_bit << 4)) - 16.0) * scale
+        };
+        let packed = &block[6..];
+        out.extend((0..16).map(|i| value(packed[i] & 0x0F, i)));
+        out.extend((0..16).map(|i| value(packed[i] >> 4, i + 16)));
+    }
+    out
+}
+
 /// Summary returned by [`gguf_to_safetensors`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GgufConversionSummary {
     /// Total number of tensors written to the output `.safetensors` file.
     pub tensor_count: usize,
-    /// Number of block-quantized tensors (`Q4_0`, `Q4_1`, `Q8_0`, `Q8_1`) dequantized to `F32`.
+    /// Number of block-quantized tensors (`Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q8_1`) dequantized to `F32`.
     ///
     /// Unquantized plain tensors preserved with their original dtype and raw bytes are
     /// excluded from this count.
@@ -249,6 +278,7 @@ fn checked_element_count(name: &str, shape: &[usize]) -> Result<usize, String> {
 ///   pre-quantized floating-point weights) via [`GgufTensor::to_f32`]:
 ///   - `Q4_0` → `F32`
 ///   - `Q4_1` → `F32`
+///   - `Q5_0` → `F32`
 ///   - `Q8_0` → `F32`
 ///   - `Q8_1` → `F32` (element reconstruction `q * d`; auxiliary sum `s` is ignored)
 /// - Supported plain tensors keep their exact [`DType`] and raw bytes without float
@@ -298,7 +328,7 @@ pub fn gguf_to_safetensors(input: &Path, output: &Path) -> Result<GgufConversion
         let expected_elems = checked_element_count(&tensor.name, &tensor.shape)?;
 
         match &tensor.dtype {
-            GgufType::Q4_0 | GgufType::Q4_1 | GgufType::Q8_0 | GgufType::Q8_1 => {
+            GgufType::Q4_0 | GgufType::Q4_1 | GgufType::Q5_0 | GgufType::Q8_0 | GgufType::Q8_1 => {
                 let expected_bytes = data_size(&tensor)?;
                 if tensor.raw.len() as u64 != expected_bytes {
                     return Err(format!(

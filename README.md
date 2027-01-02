@@ -178,7 +178,7 @@ crushml run model.safetensors --min-sqnr 30
 | `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR] [--overwrite]` | Regenerate loaders for a saved run. Existing files are replaced only with `--overwrite`. |
-| `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints tensor by tensor. |
+| `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints or two `.onnx` models tensor by tensor. |
 | `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |
@@ -302,9 +302,22 @@ Writes `model_fp16.onnx`, `model_int8_tensor.onnx` and `model_int8_channel.onnx`
 
 - `FP16` stores the weights as `FLOAT16` and casts them back with `Cast` (opset 9+).
 - `INT8` is weight-only QDQ: `INT8` weights read through `DequantizeLinear` (opset 10+ per tensor, 13+ per channel, along axis 0). Activations are not quantized, so no `QuantizeLinear` nodes are added.
-- Only finite `FLOAT`/`FLOAT16` initializers of rank 2 or higher are rewritten. Biases, scalars, graph inputs, `Constant` nodes and subgraph initializers stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
+- Only finite `FLOAT`/`FLOAT16` tensors of rank 2 or higher are rewritten, in initializers and in the `value` of `Constant` nodes. Biases, scalars and graph inputs stay as they are. `FP16` also skips weights that are already `FLOAT16` or out of its range.
+- The subgraphs of `If`, `Loop` and `Scan` are included, up to 32 graphs deep. A weight in one is reported as `<output>:<attribute>:<name>`, for example `y:then_branch:w`, because two branches can use the same name. Sparse tensors and the bodies of model-local functions are left alone.
 - A variant the model cannot support is skipped with a warning. Models before IR version 4, and models with external data files, are not supported.
 - The metrics compare the rewritten weights with the originals, decoded from each written file. Accuracy is not measured, and the INT4, `--mmap` and GGUF options do not apply.
+
+Compare two `.onnx` models with the same options as for `.safetensors` files:
+
+```bash
+crushml diff model.onnx .crushml/run-1735550000/model_int8_channel.onnx --min-cosine 0.99
+```
+
+- Tensors are matched by the name the operators use. A quantized weight is one row with its decoded values, so `w` is compared with `w` and not with `w__quantized`. Its dtype is the stored one (`F16` or `I8`), and its size includes scale and zero point.
+- This follows `Cast`, and `INT8` `DequantizeLinear` with zero point 0 along axis 0 or per tensor. Weights quantized in another way are compared as they are stored.
+- Types without numeric support, such as `STRING`, are only checked for equal data.
+- `Constant` nodes are compared if they hold a float tensor of rank 2 or higher, and subgraphs are included. Sparse initializers and the operators are not compared.
+- An `.onnx` model cannot be compared with a `.safetensors` checkpoint.
 
 ## Regenerate loaders from a saved run
 
@@ -346,10 +359,10 @@ path is accepted (`run`, `run --format gguf` and `diff`):
 Export SafeTensors weights using Q4_0 and Q8_0 by default, or choose which encodings to compare.
 
     crushml run model.safetensors --format gguf
-    crushml run model.safetensors --format gguf --gguf-types q4_0,q4_1,q8_0,q8_1
+    crushml run model.safetensors --format gguf --gguf-types q4_0,q4_1,q5_0,q8_0,q8_1
     crushml run --demo --format gguf --gguf-types q8_0,q4_1 --json
 
-Pass one or more of `q4_0`, `q4_1`, `q8_0`, and `q8_1` in the order you want them reported. Empty, unknown, or duplicate entries cause the command to exit before writing files.
+Pass one or more of `q4_0`, `q4_1`, `q5_0`, `q8_0`, and `q8_1` in the order you want them reported. Empty, unknown, or duplicate entries cause the command to exit before writing files.
 
 `Q8_1` is an intermediate GGML dot-product format. For fidelity checks, `crushml` reconstructs its elements as `q * d` and reports `cosine_similarity` and `max_abs_diff` for each file.
 
@@ -391,13 +404,14 @@ Bash and PowerShell commands enable completions for the current session.
 
 ## Library Usage
 
-Four runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
+Five runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
 
 ```bash
 cargo run --example demo_sweep             # demo sweep; writes artifacts under .crushml/
 cargo run --example safetensors_roundtrip  # write a .safetensors file, read it back, compare
 cargo run --example diff_checkpoints       # compare two checkpoints
 cargo run --example gguf_roundtrip         # export to GGUF and read it back
+cargo run --example onnx_quantize          # quantize a tiny ONNX model to FP16 and INT8
 ```
 
 ```rust

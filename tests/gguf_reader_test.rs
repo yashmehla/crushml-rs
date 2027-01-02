@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::gguf::{write_gguf, GgufQuantization};
 use crushml::gguf_reader::{
-    dequantize_q4_0, dequantize_q4_1, dequantize_q8_0, dequantize_q8_1, gguf_to_safetensors,
-    parse_gguf, read_gguf, GgufType, MetaValue, BLOCK_LEN,
+    dequantize_q4_0, dequantize_q4_1, dequantize_q5_0, dequantize_q8_0, dequantize_q8_1,
+    gguf_to_safetensors, parse_gguf, read_gguf, GgufType, MetaValue, BLOCK_LEN,
 };
 use crushml::quantize::{cosine_similarity, max_abs_diff};
 use crushml::safetensors::{read_safetensors, write_safetensors, DType, TensorData};
@@ -15,6 +15,7 @@ use half::{bf16, f16};
 const F32: u32 = 0;
 const Q4_0: u32 = 2;
 const Q4_1: u32 = 3;
+const Q5_0: u32 = 6;
 const Q8_0: u32 = 8;
 const Q8_1: u32 = 9;
 
@@ -378,6 +379,83 @@ fn rejects_invalid_and_truncated_q4_1_and_q8_1_tensors() {
 }
 
 #[test]
+fn dequantizes_hand_built_q5_0_block() {
+    // d = 0.5. Value i has low nibble i (or 15 - i) and alternating fifth bits.
+    let mut block = f16::from_f32(0.5).to_le_bytes().to_vec();
+    block.extend(0xAAAA_5555_u32.to_le_bytes());
+    block.extend((0..16_u8).map(|i| i | ((15 - i) << 4)));
+
+    let first = (0..16).map(|i| i + if i % 2 == 0 { 16 } else { 0 });
+    let second = (0..16).map(|i| 15 - i + if i % 2 == 1 { 16 } else { 0 });
+    let expected: Vec<f32> = first
+        .chain(second)
+        .map(|q: i32| (q - 16) as f32 * 0.5)
+        .collect();
+    assert_eq!(dequantize_q5_0(&block), expected);
+
+    // Trailing bytes that do not fill a block are ignored.
+    block.extend([0xCC; 21]);
+    assert_eq!(dequantize_q5_0(&block), expected);
+}
+
+#[test]
+fn rejects_invalid_and_truncated_q5_0_tensors() {
+    let cases = [
+        (
+            "not a multiple of 32",
+            Builder::new()
+                .tensor("t", &[16, 2], Q5_0, vec![0; 22])
+                .build(),
+        ),
+        (
+            "past the end of the file",
+            Builder::new().tensor("t", &[64], Q5_0, vec![0; 22]).build(),
+        ),
+    ];
+    for (expected, bytes) in cases {
+        let err = parse_gguf(&bytes).expect_err(expected);
+        assert!(err.contains(expected), "expected '{expected}', got '{err}'");
+    }
+
+    // A valid file parses, and cutting its last block byte fails.
+    let full = Builder::new().tensor("t", &[32], Q5_0, vec![0; 22]).build();
+    let file = parse_gguf(&full).unwrap();
+    assert_eq!(file.tensors[0].dtype, GgufType::Q5_0);
+    assert_eq!(file.tensors[0].raw.len(), 22);
+    let padding = 22_usize.next_multiple_of(32) - 22;
+    assert!(parse_gguf(&full[..full.len() - padding - 1]).is_err());
+}
+
+#[test]
+fn q5_0_accuracy_is_between_q4_0_and_q8_0() {
+    let dir = TempDir::new("crushml_gguf_q5_0_accuracy");
+    let original: Vec<f32> = (0..256)
+        .map(|i| (i as f32 * 0.29).sin() * 1.2 + (i as f32 * 0.07).cos() * 0.4)
+        .collect();
+    let tensor = TensorData::from_f32("w", vec![8, 32], &original);
+
+    let squared_error = |quantization| {
+        let path = dir.path().join("w.gguf");
+        write_gguf(&path, std::slice::from_ref(&tensor), quantization).unwrap();
+        let decoded = read_gguf(&path)
+            .unwrap()
+            .tensor("w")
+            .unwrap()
+            .to_f32()
+            .unwrap();
+        original
+            .iter()
+            .zip(&decoded)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+    };
+    let q4 = squared_error(GgufQuantization::Q4_0);
+    let q5 = squared_error(GgufQuantization::Q5_0);
+    let q8 = squared_error(GgufQuantization::Q8_0);
+    assert!(q8 < q5 && q5 < q4, "q8 {q8}, q5 {q5}, q4 {q4}");
+}
+
+#[test]
 fn quantized_tensors_stay_close_to_the_weights() {
     let file = parse_gguf(&sample()).unwrap();
     let original = weights(128);
@@ -607,6 +685,7 @@ fn round_trips_all_quantization_formats_with_expected_fidelity() {
     let cases = [
         (GgufQuantization::Q4_0, "q4_0", 0.99, 0.25, 0.85),
         (GgufQuantization::Q4_1, "q4_1", 0.995, 0.16, 0.25),
+        (GgufQuantization::Q5_0, "q5_0", 0.995, 0.13, 0.42),
         (GgufQuantization::Q8_0, "q8_0", 0.9999, 0.02, 0.06),
         (GgufQuantization::Q8_1, "q8_1", 0.9999, 0.02, 0.06),
     ];
@@ -837,6 +916,7 @@ fn cli_inspect_and_diff_accept_converted_safetensors() {
     for (quant, label, min_cosine) in [
         (GgufQuantization::Q4_0, "q4_0", 0.99),
         (GgufQuantization::Q4_1, "q4_1", 0.995),
+        (GgufQuantization::Q5_0, "q5_0", 0.995),
         (GgufQuantization::Q8_0, "q8_0", 0.9999),
         (GgufQuantization::Q8_1, "q8_1", 0.9999),
     ] {
