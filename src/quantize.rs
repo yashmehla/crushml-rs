@@ -60,6 +60,217 @@ fn sanitize_f32(x: f32) -> f32 {
     }
 }
 
+/// Pure-Rust deterministic PRNG (SplitMix64) for reproducible stochastic rounding.
+#[derive(Debug, Clone, Copy)]
+pub struct StochasticRng {
+    state: u64,
+}
+
+impl StochasticRng {
+    /// Create a deterministic generator from `seed`.
+    pub const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// Return the next uniformly distributed 64-bit value.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Return a uniform sample in `[0.0, 1.0)` with 53-bit precision.
+    pub fn next_unit_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+#[inline]
+fn next_f16_up(h: f16) -> f16 {
+    let bits = h.to_bits();
+    if h == f16::MAX {
+        return h;
+    }
+    if bits == 0x8000 || bits == 0x0000 {
+        return f16::from_bits(0x0001);
+    }
+    if (bits & 0x8000) != 0 {
+        f16::from_bits(bits - 1)
+    } else {
+        f16::from_bits(bits + 1)
+    }
+}
+
+#[inline]
+fn next_f16_down(h: f16) -> f16 {
+    let bits = h.to_bits();
+    if h == f16::MIN {
+        return h;
+    }
+    if bits == 0x0000 || bits == 0x8000 {
+        return f16::from_bits(0x8001);
+    }
+    if (bits & 0x8000) != 0 {
+        f16::from_bits(bits + 1)
+    } else {
+        f16::from_bits(bits - 1)
+    }
+}
+
+#[inline]
+fn stochastic_round_int(x: f32, lo: f64, hi: f64, rng: &mut StochasticRng) -> f64 {
+    let v = (x as f64).clamp(lo, hi);
+    let floor = v.floor();
+    let frac = v - floor;
+    if frac == 0.0 {
+        return floor;
+    }
+    let rounded = if rng.next_unit_f64() < frac {
+        floor + 1.0
+    } else {
+        floor
+    };
+    rounded.clamp(lo, hi)
+}
+
+/// Convert `f32` weights to IEEE 754 `f16` bytes using deterministic unbiased stochastic rounding.
+pub fn quantize_fp16_bytes_stochastic(weights: &[f32], seed: u64) -> Vec<u8> {
+    let f16_max = f16::MAX.to_f32();
+    let f16_min = f16::MIN.to_f32();
+    let mut rng = StochasticRng::new(seed);
+    let mut out = Vec::with_capacity(weights.len() * 2);
+
+    for &w in weights {
+        let clamped = sanitize_f32(w).clamp(f16_min, f16_max);
+        let nearest = f16::from_f32(clamped);
+        let nearest_f32 = nearest.to_f32();
+        let chosen = if nearest_f32 == clamped {
+            nearest
+        } else {
+            let (low, high) = if nearest_f32 < clamped {
+                (nearest, next_f16_up(nearest))
+            } else {
+                (next_f16_down(nearest), nearest)
+            };
+            let lo_f = low.to_f32() as f64;
+            let hi_f = high.to_f32() as f64;
+            let span = hi_f - lo_f;
+            if span <= 0.0 {
+                nearest
+            } else {
+                let prob_high = ((clamped as f64) - lo_f) / span;
+                if rng.next_unit_f64() < prob_high {
+                    high
+                } else {
+                    low
+                }
+            }
+        };
+        out.extend_from_slice(&chosen.to_le_bytes());
+    }
+    out
+}
+
+/// Quantize `weights` to symmetric signed `i8` using deterministic stochastic rounding.
+pub fn quantize_int8_symmetric_stochastic(
+    weights: &[f32],
+    shape: &[usize],
+    per_channel: bool,
+    seed: u64,
+) -> Int8Tensor {
+    let mut rng = StochasticRng::new(seed);
+    if per_channel && shape.len() >= 2 && shape[0] > 0 {
+        let rows = shape[0];
+        let cols = weights.len() / rows;
+        let mut data = Vec::with_capacity(weights.len());
+        let mut scales = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let slice = &weights[r * cols..(r + 1) * cols];
+            let max_abs = slice
+                .iter()
+                .map(|&x| sanitize_f32(x).abs())
+                .fold(0.0_f32, f32::max);
+            let scale = if max_abs > 1e-8 && max_abs.is_finite() {
+                max_abs / 127.0
+            } else {
+                1.0
+            };
+            scales.push(scale);
+            for &x in slice {
+                let q = stochastic_round_int(sanitize_f32(x) / scale, -127.0, 127.0, &mut rng);
+                data.push(q as i8);
+            }
+        }
+        return Int8Tensor {
+            data,
+            scales,
+            per_channel: true,
+        };
+    }
+
+    let max_abs = weights
+        .iter()
+        .map(|&x| sanitize_f32(x).abs())
+        .fold(0.0_f32, f32::max);
+    let scale = if max_abs > 1e-8 && max_abs.is_finite() {
+        max_abs / 127.0
+    } else {
+        1.0
+    };
+    let data = weights
+        .iter()
+        .map(|&x| stochastic_round_int(sanitize_f32(x) / scale, -127.0, 127.0, &mut rng) as i8)
+        .collect();
+    Int8Tensor {
+        data,
+        scales: vec![scale],
+        per_channel: false,
+    }
+}
+
+/// Quantize `weights` to packed signed INT4 (`-7..=7`) using deterministic stochastic rounding.
+pub fn quantize_int4_packed_stochastic(
+    weights: &[f32],
+    block_size: usize,
+    seed: u64,
+) -> Int4PackedTensor {
+    let block = block_size.max(1);
+    let mut rng = StochasticRng::new(seed);
+    let mut scales = Vec::with_capacity(weights.len().div_ceil(block));
+    let mut q_vals = Vec::with_capacity(weights.len());
+
+    for chunk in weights.chunks(block) {
+        let max_abs = chunk
+            .iter()
+            .map(|&x| sanitize_f32(x).abs())
+            .fold(0.0_f32, f32::max);
+        let scale = if max_abs > 1e-8 && max_abs.is_finite() {
+            max_abs / 7.0
+        } else {
+            1.0
+        };
+        scales.push(scale);
+        for &x in chunk {
+            let q = stochastic_round_int(sanitize_f32(x) / scale, -7.0, 7.0, &mut rng) as i8;
+            q_vals.push((q + 8) as u8);
+        }
+    }
+
+    let mut packed = Vec::with_capacity(q_vals.len().div_ceil(2));
+    for pair in q_vals.chunks(2) {
+        let lo = pair[0] & 0x0F;
+        let hi = pair.get(1).copied().unwrap_or(8) & 0x0F;
+        packed.push(lo | (hi << 4));
+    }
+    Int4PackedTensor {
+        packed,
+        scales,
+        len: weights.len(),
+    }
+}
+
 /// Convert `f32` weights to IEEE 754 `f16` raw little-endian bytes.
 pub fn quantize_fp16_bytes(weights: &[f32]) -> Vec<u8> {
     let f16_max = f16::MAX.to_f32();
@@ -967,5 +1178,82 @@ mod tests {
             0x7B, 0x7C, 0xFC, 0x7C, 0xFC, 0x7C, 0xFC, 0x7E, 0xFE,
         ];
         assert_eq!(quantize_f8_e5m2(&inputs), expected);
+    }
+
+    #[test]
+    fn test_stochastic_rounding_determinism_and_special_floats() {
+        let weights = [
+            0.0_f32,
+            1.0,
+            -1.0,
+            0.1234567,
+            -0.3333333,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+
+        assert_eq!(
+            quantize_fp16_bytes_stochastic(&weights, 42),
+            quantize_fp16_bytes_stochastic(&weights, 42)
+        );
+        let i8_a = quantize_int8_symmetric_stochastic(&weights, &[2, 4], true, 42);
+        let i8_b = quantize_int8_symmetric_stochastic(&weights, &[2, 4], true, 42);
+        assert_eq!(i8_a.data, i8_b.data);
+        assert_eq!(i8_a.scales, i8_b.scales);
+        assert!(i8_a.per_channel);
+
+        let i4_a = quantize_int4_packed_stochastic(&weights[..7], 4, 42);
+        let i4_b = quantize_int4_packed_stochastic(&weights[..7], 4, 42);
+        assert_eq!(i4_a.packed, i4_b.packed);
+        assert_eq!(i4_a.scales, i4_b.scales);
+        assert_eq!(i4_a.len, 7);
+
+        let fp16_vals = dequantize_fp16_bytes(&quantize_fp16_bytes_stochastic(&weights, 99));
+        assert!(fp16_vals.iter().all(|v| v.is_finite()));
+        assert_eq!(fp16_vals[0], 0.0);
+        assert_eq!(fp16_vals[1], 1.0);
+        assert_eq!(fp16_vals[2], -1.0);
+    }
+
+    #[test]
+    fn test_stochastic_rounding_is_unbiased_across_formats() {
+        let n = 4096usize;
+        // FP16: value midway between two adjacent representable f16 values (~1.0 + 2^-12).
+        let target_fp16 = 1.0_f32 + 0.3 * 2.0_f32.powi(-10);
+        let fp16_in = vec![target_fp16; n];
+        let fp16_out = dequantize_fp16_bytes(&quantize_fp16_bytes_stochastic(&fp16_in, 7));
+        let fp16_mean = fp16_out.iter().map(|&v| v as f64).sum::<f64>() / (n as f64);
+        assert!(
+            (fp16_mean - target_fp16 as f64).abs() < 5e-5,
+            "FP16 stochastic mean {fp16_mean} drifted from {target_fp16}"
+        );
+        // Nearest-even would collapse every sample to a single value, whereas stochastic mixes both.
+        assert!(fp16_out.iter().any(|&v| v < target_fp16));
+        assert!(fp16_out.iter().any(|&v| v > target_fp16));
+
+        // INT8: anchor max_abs = 1.0 so scale = 1/127, test negative fractional value.
+        let target_neg = -0.3712_f32;
+        let mut i8_in = vec![target_neg; n];
+        i8_in[0] = 1.0;
+        let q8 = quantize_int8_symmetric_stochastic(&i8_in, &[n], false, 13);
+        let r8 = dequantize_int8(&q8, &[n]);
+        let i8_mean = r8[1..].iter().map(|&v| v as f64).sum::<f64>() / ((n - 1) as f64);
+        assert!(
+            (i8_mean - target_neg as f64).abs() < 5e-4,
+            "INT8 stochastic mean {i8_mean} drifted from {target_neg}"
+        );
+
+        // INT4: single block covering all samples, anchor max_abs = 1.0 so scale = 1/7.
+        let target_i4 = 0.25_f32;
+        let mut i4_in = vec![target_i4; n];
+        i4_in[0] = 1.0;
+        let q4 = quantize_int4_packed_stochastic(&i4_in, n, 29);
+        let r4 = dequantize_int4_packed(&q4, n);
+        let i4_mean = r4[1..].iter().map(|&v| v as f64).sum::<f64>() / ((n - 1) as f64);
+        assert!(
+            (i4_mean - target_i4 as f64).abs() < 5e-3,
+            "INT4 stochastic mean {i4_mean} drifted from {target_i4}"
+        );
     }
 }
