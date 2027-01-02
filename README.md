@@ -140,6 +140,7 @@ The recommended variant still uses the existing cosine-drop budget.
 | `crushml doctor [--json]` | Diagnose the platform, active SIMD backend, Rayon thread count, and loopback HTTP bind availability. |
 | `crushml run [OPTIONS] [MODEL_PATH]` | Compare compression variants for a local `.safetensors` file or [sharded checkpoint](#sharded-checkpoints). Use `--demo` to omit the path. |
 | `crushml bundle <RESULTS_FILE> [--variant NAME] [--lang LANG] [-o DIR]` | Regenerate loaders for a saved run. |
+| `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints tensor by tensor. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |
 
@@ -148,11 +149,12 @@ The recommended variant still uses the existing cosine-drop budget.
 | Root | `-V`, `--version` | Print the version. |
 | Root and subcommands | `-h`, `--help` | Print help for the current command. |
 | run | `-o`, `--output <DIR>` | Write artifacts and reports here (default `.crushml`). |
+| run | `--format <FORMAT>` | Set the output artifact format: `safetensors` (default) or `gguf`. `gguf` does not support `--ui`, `--max-drop`, `--threads`, `--mmap`, or `--block-size`. |
 | run | `--max-drop <NUMBER>` | Set the largest cosine similarity drop allowed when choosing a winner (default `0.015`). |
 | run | `--demo` | Benchmark the built-in model. |
 | run | `-j`, `--threads <N>` | Use a dedicated Rayon pool with N workers (N ≥ 1) for the SafeTensors sweep. |
 | run | `--mmap` | Read the input `.safetensors` file or sharded checkpoint via memory mapping (`memmap2`). Cannot be combined with `--demo` or `--format gguf`. |
-| info, run | `--json` | Print machine-readable JSON to standard output. |
+| info, run, diff | `--json` | Print machine-readable JSON to standard output. |
 | run | `--ui` | Launch the studio after compression. |
 | run | `-q`, `--quiet` | Hide the summary table and studio banner. Errors and requested JSON are preserved. |
 | run | `--no-browser` | With `--ui`, serve the studio without opening a browser. |
