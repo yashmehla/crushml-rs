@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::dequant::dequantize_safetensors;
+use crushml::engine::{run_crush, CrushConfig, INT4_SHAPES_METADATA_KEY};
 use crushml::quantize::{
     cosine_similarity, quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
@@ -215,6 +216,144 @@ fn roundtrip_dequant_custom_block_size_and_validation() {
     let restored = read_safetensors_with_metadata(&output).unwrap();
     let vals = f32_from_raw(&restored.tensors[0].raw);
     assert!(cosine_similarity(&orig, &vals) >= 0.98);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_crush_int4_preserves_multidim_and_odd_shapes() {
+    let dir = temp_dir("int4_shapes");
+    let source = dir.join("model.safetensors");
+    let out_dir = dir.join("out");
+    let restored_path = dir.join("restored.safetensors");
+
+    let even_2d = sample_weights(32); // [4, 8]
+    let odd_2d = sample_weights(15); // [3, 5] -> 8 packed bytes (1 padding nibble)
+    let odd_1d = sample_weights(17); // [17] across block_size=16 boundary -> 9 packed bytes, 2 scales
+
+    let tensors = vec![
+        TensorData::from_f32("even_2d", vec![4, 8], &even_2d),
+        TensorData::from_f32("odd_2d", vec![3, 5], &odd_2d),
+        TensorData::from_f32("odd_1d", vec![17], &odd_1d),
+    ];
+    write_safetensors(&source, &tensors, None).unwrap();
+
+    let cfg = CrushConfig {
+        model_path: Some(source),
+        output_dir: out_dir,
+        int4_block_size: 16,
+        ..Default::default()
+    };
+    let result = run_crush(&cfg).unwrap();
+    let int4_path = PathBuf::from(
+        &result
+            .variants
+            .iter()
+            .find(|v| v.variant == "int4_packed")
+            .expect("int4_packed variant missing")
+            .artifact,
+    );
+
+    let int4_file = read_safetensors_with_metadata(&int4_path).unwrap();
+    let raw_shapes = int4_file
+        .metadata
+        .get(INT4_SHAPES_METADATA_KEY)
+        .expect("missing crushml_int4_shapes metadata");
+    let shapes: BTreeMap<String, Vec<usize>> = serde_json::from_str(raw_shapes).unwrap();
+    assert_eq!(shapes.get("even_2d"), Some(&vec![4, 8]));
+    assert_eq!(shapes.get("odd_2d"), Some(&vec![3, 5]));
+    assert_eq!(shapes.get("odd_1d"), Some(&vec![17]));
+
+    let summary = dequantize_safetensors(&int4_path, &restored_path, 16).unwrap();
+    assert_eq!(summary.dequantized_int4, 3);
+
+    let restored = read_safetensors_with_metadata(&restored_path).unwrap();
+    let by_name: BTreeMap<&str, &TensorData> = restored
+        .tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
+
+    for (name, expected_shape, orig) in [
+        ("even_2d", vec![4, 8], &even_2d),
+        ("odd_2d", vec![3, 5], &odd_2d),
+        ("odd_1d", vec![17], &odd_1d),
+    ] {
+        let t = by_name[name];
+        assert_eq!(t.dtype, DType::F32);
+        assert_eq!(t.shape, expected_shape, "{name} shape mismatch");
+        let vals = f32_from_raw(&t.raw);
+        assert_eq!(vals.len(), orig.len(), "{name} element count mismatch");
+        assert!(cosine_similarity(orig, &vals) >= 0.98);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_int4_without_metadata_falls_back_to_1d() {
+    let dir = temp_dir("int4_legacy");
+    let input = dir.join("legacy.safetensors");
+    let output = dir.join("restored.safetensors");
+
+    let orig = sample_weights(15); // packed into 8 bytes -> legacy 1D fallback has 16 elements
+    let q4 = quantize_int4_packed(&orig, 32);
+    let tensors = vec![
+        TensorData {
+            name: "w".into(),
+            dtype: DType::U8,
+            shape: vec![q4.packed.len()],
+            raw: q4.packed,
+        },
+        TensorData::from_f32("w.scale", vec![q4.scales.len()], &q4.scales),
+    ];
+    write_safetensors(&input, &tensors, None).unwrap();
+
+    let summary = dequantize_safetensors(&input, &output, 32).unwrap();
+    assert_eq!(summary.dequantized_int4, 1);
+
+    let restored = read_safetensors_with_metadata(&output).unwrap();
+    assert_eq!(restored.tensors[0].shape, vec![16]);
+    assert_eq!(f32_from_raw(&restored.tensors[0].raw).len(), 16);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_int4_shape_metadata_is_rejected() {
+    let dir = temp_dir("int4_bad_meta");
+    let mismatch = dir.join("mismatch.safetensors");
+    let malformed = dir.join("malformed.safetensors");
+    let output = dir.join("out.safetensors");
+
+    let q4 = quantize_int4_packed(&sample_weights(15), 32);
+    let tensors = vec![
+        TensorData {
+            name: "w".into(),
+            dtype: DType::U8,
+            shape: vec![q4.packed.len()],
+            raw: q4.packed,
+        },
+        TensorData::from_f32("w.scale", vec![q4.scales.len()], &q4.scales),
+    ];
+
+    let mut bad_shape = BTreeMap::new();
+    bad_shape.insert(
+        INT4_SHAPES_METADATA_KEY.to_string(),
+        r#"{"w":[10,10]}"#.to_string(),
+    );
+    write_safetensors(&mismatch, &tensors, Some(bad_shape)).unwrap();
+    let err = dequantize_safetensors(&mismatch, &output, 32).unwrap_err();
+    assert!(
+        err.contains("does not match packed byte length"),
+        "unexpected error: {err}"
+    );
+
+    let mut bad_json = BTreeMap::new();
+    bad_json.insert(INT4_SHAPES_METADATA_KEY.to_string(), "{not-json".to_string());
+    write_safetensors(&malformed, &tensors, Some(bad_json)).unwrap();
+    let err = dequantize_safetensors(&malformed, &output, 32).unwrap_err();
+    assert!(err.contains(INT4_SHAPES_METADATA_KEY), "unexpected error: {err}");
 
     let _ = fs::remove_dir_all(&dir);
 }

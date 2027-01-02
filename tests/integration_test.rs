@@ -1005,13 +1005,23 @@ fn test_streamed_outputs_match_in_memory_quantization() {
     ] {
         expected.push(ids.clone());
         let reference = dir.join(file);
-        let metadata = std::collections::BTreeMap::from([
+        let mut metadata = std::collections::BTreeMap::from([
             ("crushml_variant".to_string(), variant.to_string()),
             (
                 "crushml_version".to_string(),
                 env!("CARGO_PKG_VERSION").to_string(),
             ),
         ]);
+        if variant == "int4_packed" {
+            let shapes: std::collections::BTreeMap<String, Vec<usize>> = floats
+                .iter()
+                .map(|t| (t.name.clone(), t.shape.clone()))
+                .collect();
+            metadata.insert(
+                crushml::engine::INT4_SHAPES_METADATA_KEY.to_string(),
+                serde_json::to_string(&shapes).unwrap(),
+            );
+        }
         write_safetensors(&reference, &expected, Some(metadata)).unwrap();
         let streamed = std::path::Path::new(&result.output_dir).join(file);
         assert!(

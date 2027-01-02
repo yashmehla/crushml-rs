@@ -157,6 +157,9 @@ impl TensorSource {
 
 pub const INT4_BLOCK_SIZE: usize = 32;
 
+/// Safetensors `__metadata__` key storing original tensor shapes for packed INT4 outputs.
+pub const INT4_SHAPES_METADATA_KEY: &str = "crushml_int4_shapes";
+
 /// Validate that a packed INT4 block size is a power of two and at least 8.
 pub fn validate_int4_block_size(block_size: usize) -> Result<(), String> {
     if block_size >= 8 && block_size.is_power_of_two() {
@@ -650,6 +653,17 @@ fn run_crush_with_source(
             "crushml_version".to_string(),
             env!("CARGO_PKG_VERSION").to_string(),
         );
+        if variant == INT4 {
+            let shapes: BTreeMap<String, Vec<usize>> = floats
+                .iter()
+                .map(|&i| (infos[i].name.clone(), infos[i].shape.clone()))
+                .collect();
+            metadata.insert(
+                INT4_SHAPES_METADATA_KEY.to_string(),
+                serde_json::to_string(&shapes)
+                    .map_err(|e| format!("Failed to serialize INT4 tensor shapes metadata: {e}"))?,
+            );
+        }
         writers.push(Some(SafetensorsWriter::create_new(
             path,
             &declared,

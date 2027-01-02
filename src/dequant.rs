@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::engine::INT4_SHAPES_METADATA_KEY;
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, Int4PackedTensor, Int8Tensor,
 };
@@ -57,12 +58,24 @@ fn decode_scales(scale_tensor: &TensorData) -> Result<Vec<f32>, String> {
         .collect())
 }
 
+fn parse_int4_shapes(
+    metadata: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<usize>>, String> {
+    let Some(raw) = metadata.get(INT4_SHAPES_METADATA_KEY) else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_str(raw)
+        .map_err(|e| format!("Invalid '{INT4_SHAPES_METADATA_KEY}' metadata JSON: {e}"))
+}
+
 /// Dequantize a `.safetensors` checkpoint back to standard `F32` tensors.
 ///
 /// Reconstructs:
 /// - `F16` tensors via [`dequantize_fp16_bytes`]
 /// - `I8` tensors paired with `<name>.scale` (per-tensor or per-channel) via [`dequantize_int8`]
-/// - packed `U8` INT4 tensors paired with `<name>.scale` via [`dequantize_int4_packed`]
+/// - packed `U8` INT4 tensors paired with `<name>.scale` via [`dequantize_int4_packed`],
+///   restoring original shapes and trimming padding when `crushml_int4_shapes` metadata is present
+///   (falling back to flattened 1D `[raw.len() * 2]` for legacy files without metadata)
 ///
 /// All other tensors (e.g., `F32`, `I64`, `BOOL`, unscaled `I8`/`U8`, or orphan `*.scale`)
 /// and file-level `__metadata__` entries are preserved verbatim.
@@ -79,6 +92,7 @@ pub fn dequantize_safetensors(
 
     let file = read_safetensors_with_metadata(input)?;
     let input_tensors = file.tensors.len();
+    let int4_shapes = parse_int4_shapes(&file.metadata)?;
 
     let mut scale_by_name: HashMap<&str, &TensorData> = HashMap::new();
     for tensor in &file.tensors {
@@ -176,9 +190,25 @@ pub fn dequantize_safetensors(
             DType::U8 => {
                 if let Some(scale_tensor) = scale_by_name.get(scale_key.as_str()) {
                     let scales = decode_scales(scale_tensor)?;
-                    let elem_len = tensor.raw.len().checked_mul(2).ok_or_else(|| {
-                        format!("Packed INT4 tensor '{}' is too large", tensor.name)
-                    })?;
+                    let (elem_len, out_shape) =
+                        if let Some(orig_shape) = int4_shapes.get(&tensor.name) {
+                            let orig_len = checked_element_count(&tensor.name, orig_shape)?;
+                            if orig_len.div_ceil(2) != tensor.raw.len() {
+                                return Err(format!(
+                                    "Packed INT4 tensor '{}' metadata shape {:?} ({} element(s)) does not match packed byte length {}",
+                                    tensor.name,
+                                    orig_shape,
+                                    orig_len,
+                                    tensor.raw.len()
+                                ));
+                            }
+                            (orig_len, orig_shape.clone())
+                        } else {
+                            let padded_len = tensor.raw.len().checked_mul(2).ok_or_else(|| {
+                                format!("Packed INT4 tensor '{}' is too large", tensor.name)
+                            })?;
+                            (padded_len, vec![padded_len])
+                        };
                     let expected_scales = if elem_len == 0 {
                         0
                     } else {
@@ -200,7 +230,7 @@ pub fn dequantize_safetensors(
                         len: elem_len,
                     };
                     let vals = dequantize_int4_packed(&q, block_size);
-                    out_tensors.push(TensorData::from_f32(&tensor.name, vec![elem_len], &vals));
+                    out_tensors.push(TensorData::from_f32(&tensor.name, out_shape, &vals));
                     consumed_scales.insert(scale_key);
                     dequantized_int4 += 1;
                 } else {
