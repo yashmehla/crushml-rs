@@ -404,7 +404,7 @@ Bash and PowerShell commands enable completions for the current session.
 
 ## Library Usage
 
-Five runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
+Six runnable examples in [`examples/`](examples/) use the library directly, without the CLI binary:
 
 ```bash
 cargo run --example demo_sweep             # demo sweep; writes artifacts under .crushml/
@@ -412,6 +412,7 @@ cargo run --example safetensors_roundtrip  # write a .safetensors file, read it 
 cargo run --example diff_checkpoints       # compare two checkpoints
 cargo run --example gguf_roundtrip         # export to GGUF and read it back
 cargo run --example onnx_quantize          # quantize a tiny ONNX model to FP16 and INT8
+cargo run --example dequant_roundtrip      # unpack INT4 back to F32 and check it
 ```
 
 ```rust
