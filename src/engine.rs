@@ -32,6 +32,8 @@ pub struct CrushConfig {
     pub max_cosine_drop: f64,
     pub int4_clip_search: bool,
     pub int4_block_size: usize,
+    /// Layer name patterns (case-insensitive substrings) kept in FP16 for INT8/INT4 variants.
+    pub keep_fp16: Vec<String>,
     pub demo: bool,
     pub seed: u64,
 }
@@ -44,6 +46,7 @@ impl Default for CrushConfig {
             max_cosine_drop: 0.015,
             int4_clip_search: false,
             int4_block_size: INT4_BLOCK_SIZE,
+            keep_fp16: Vec::new(),
             demo: false,
             seed: 42,
         }
@@ -85,6 +88,12 @@ pub struct CrushResult {
     /// Block size used for packed INT4 quantization; absent in older reports.
     #[serde(default)]
     pub int4_block_size: Option<usize>,
+    /// Normalized layer name patterns kept in FP16 for INT8/INT4 variants; absent in older reports.
+    #[serde(default)]
+    pub keep_fp16_patterns: Vec<String>,
+    /// Floating-point tensors kept in FP16 across INT8/INT4 variants; absent in older reports.
+    #[serde(default)]
+    pub fp16_kept_tensors: Vec<String>,
     pub tensor_count: usize,
     pub total_params: usize,
     pub recommended_variant: String,
@@ -165,6 +174,58 @@ pub const INT4_BLOCK_SIZE: usize = 32;
 /// Safetensors `__metadata__` key storing original tensor shapes for packed INT4 outputs.
 pub const INT4_SHAPES_METADATA_KEY: &str = "crushml_int4_shapes";
 
+/// Safetensors `__metadata__` key storing normalized `--keep-fp16` patterns on mixed-precision outputs.
+pub const KEEP_FP16_METADATA_KEY: &str = "crushml_keep_fp16";
+
+/// Parse a comma-separated list of `--keep-fp16` layer name patterns.
+///
+/// Trims whitespace, lowercases, preserves order, deduplicates, and rejects empty input or empty entries.
+pub fn parse_keep_fp16(raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        return Err(
+            "--keep-fp16 must not be empty; expected comma-separated layer patterns (e.g. norm,head)"
+                .into(),
+        );
+    }
+
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let pattern = item.trim().to_ascii_lowercase();
+        if pattern.is_empty() {
+            return Err("--keep-fp16 contains an empty pattern".into());
+        }
+        if !out.contains(&pattern) {
+            out.push(pattern);
+        }
+    }
+    Ok(out)
+}
+
+/// Normalize `--keep-fp16` patterns supplied via [`CrushConfig::keep_fp16`]:
+/// splits comma-separated entries, trims whitespace, lowercases, drops empties,
+/// and deduplicates while preserving order.
+pub fn normalize_keep_fp16(patterns: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in patterns {
+        for item in raw.split(',') {
+            let pattern = item.trim().to_ascii_lowercase();
+            if !pattern.is_empty() && !out.contains(&pattern) {
+                out.push(pattern);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a tensor name matches any normalized `--keep-fp16` pattern (case-insensitive substring).
+pub fn is_kept_fp16(name: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    patterns.iter().any(|p| lower.contains(p.as_str()))
+}
+
 /// Validate that a packed INT4 block size is a power of two and at least 8.
 pub fn validate_int4_block_size(block_size: usize) -> Result<(), String> {
     if block_size >= 8 && block_size.is_power_of_two() {
@@ -212,9 +273,17 @@ fn int8_scale_count(shape: &[usize], per_channel: bool) -> usize {
 }
 
 /// The tensors a variant's file will hold for one floating-point input tensor.
-fn declare_outputs(variant: usize, t: &TensorInfo, int4_block_size: usize) -> Vec<TensorInfo> {
+fn declare_outputs(
+    variant: usize,
+    t: &TensorInfo,
+    int4_block_size: usize,
+    keep_fp16: bool,
+) -> Vec<TensorInfo> {
     let n = t.byte_len / element_size(&t.dtype);
     let data = |dtype: DType, bytes: usize| TensorInfo::new(&t.name, dtype, t.shape.clone(), bytes);
+    if keep_fp16 && matches!(variant, INT8_TENSOR | INT8_CHANNEL | INT4) {
+        return vec![data(DType::F16, n * 2)];
+    }
     let scale = |count: usize| {
         TensorInfo::new(
             format!("{}.scale", t.name),
@@ -246,10 +315,18 @@ fn variant_header(
     passthrough: &[usize],
     mut metadata: BTreeMap<String, String>,
     int4_block_size: usize,
+    keep_fp16_patterns: &[String],
 ) -> Result<(Vec<TensorInfo>, BTreeMap<String, String>), String> {
     let mut declared: Vec<TensorInfo> = floats
         .iter()
-        .flat_map(|&i| declare_outputs(variant, &infos[i], int4_block_size))
+        .flat_map(|&i| {
+            declare_outputs(
+                variant,
+                &infos[i],
+                int4_block_size,
+                is_kept_fp16(&infos[i].name, keep_fp16_patterns),
+            )
+        })
         .collect();
     declared.extend(passthrough.iter().map(|&i| infos[i].clone()));
     metadata.insert(
@@ -260,9 +337,16 @@ fn variant_header(
         "crushml_version".to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
     );
+    if !keep_fp16_patterns.is_empty() && matches!(variant, INT8_TENSOR | INT8_CHANNEL | INT4) {
+        metadata.insert(
+            KEEP_FP16_METADATA_KEY.to_string(),
+            keep_fp16_patterns.join(","),
+        );
+    }
     if variant == INT4 {
         let shapes: BTreeMap<String, Vec<usize>> = floats
             .iter()
+            .filter(|&&i| !is_kept_fp16(&infos[i].name, keep_fp16_patterns))
             .map(|&i| (infos[i].name.clone(), infos[i].shape.clone()))
             .collect();
         metadata.insert(
@@ -685,6 +769,7 @@ pub fn quantize_checkpoint(input: &Path, precision: &str, output: &Path) -> Resu
         &passthrough,
         reader.metadata.clone(),
         INT4_BLOCK_SIZE,
+        &[],
     )?;
     let writer = SafetensorsWriter::create_new(output, &declared, Some(metadata))?;
     let result = write_quantized(&mut reader, writer, variant, &floats, &passthrough);
@@ -796,6 +881,7 @@ fn run_crush_with_source(
 ) -> Result<CrushResult, String> {
     let int4_block_size = config.int4_block_size;
     validate_int4_block_size(int4_block_size)?;
+    let keep_fp16_patterns = normalize_keep_fp16(&config.keep_fp16);
     let (run_id, run_dir) = create_run_dir(&config.output_dir)?;
     let run_dir = normalize_path(&run_dir);
 
@@ -848,6 +934,7 @@ fn run_crush_with_source(
             &passthrough,
             base_metadata.clone(),
             int4_block_size,
+            &keep_fp16_patterns,
         )?;
         writers.push(Some(SafetensorsWriter::create_new(
             path,
@@ -876,6 +963,7 @@ fn run_crush_with_source(
     let mut next_layer = 0;
     // The current layer's weights, one per variant, until its bias arrives.
     let mut pending_weights: Vec<Vec<f32>> = Vec::new();
+    let mut fp16_kept_tensors: Vec<String> = Vec::new();
 
     // One tensor at a time: load it, quantize it, write it, then drop it.
     for &index in &floats {
@@ -901,38 +989,62 @@ fn run_crush_with_source(
             writer.push(&fp16)?;
         }
 
-        // INT8 (per-tensor & per-channel)
-        let mut int8 = Vec::with_capacity(2);
-        for (variant, per_channel) in [(INT8_TENSOR, false), (INT8_CHANNEL, true)] {
-            let q = quantize_int8_symmetric(&values, shape, per_channel);
-            let raw: Vec<u8> = q.data.iter().map(|&v| v as u8).collect();
-            if let Some(writer) = writers[variant].as_mut() {
-                writer.push(&raw)?;
-                writer.push(&TensorData::from_f32("", vec![], &q.scales).raw)?;
+        let kept_fp16 = is_kept_fp16(name, &keep_fp16_patterns);
+        let fp16_recon = dequantize_fp16_bytes(&fp16);
+        let (recon, latency_raws) = if kept_fp16 {
+            fp16_kept_tensors.push(name.clone());
+            for variant in [INT8_TENSOR, INT8_CHANNEL, INT4] {
+                if let Some(writer) = writers[variant].as_mut() {
+                    writer.push(&fp16)?;
+                }
             }
-            int8.push((dequantize_int8(&q, shape), raw));
-        }
+            (
+                [
+                    values.clone(),
+                    fp16_recon.clone(),
+                    fp16_recon.clone(),
+                    fp16_recon.clone(),
+                    fp16_recon,
+                ],
+                None,
+            )
+        } else {
+            // INT8 (per-tensor & per-channel)
+            let mut int8 = Vec::with_capacity(2);
+            for (variant, per_channel) in [(INT8_TENSOR, false), (INT8_CHANNEL, true)] {
+                let q = quantize_int8_symmetric(&values, shape, per_channel);
+                let raw: Vec<u8> = q.data.iter().map(|&v| v as u8).collect();
+                if let Some(writer) = writers[variant].as_mut() {
+                    writer.push(&raw)?;
+                    writer.push(&TensorData::from_f32("", vec![], &q.scales).raw)?;
+                }
+                int8.push((dequantize_int8(&q, shape), raw));
+            }
 
-        // Packed INT4 (2 weights per byte)
-        let q4 = quantize_int4_packed_with_clip_search(
-            &values,
-            int4_block_size,
-            config.int4_clip_search,
-        );
-        if let Some(writer) = writers[INT4].as_mut() {
-            writer.push(&q4.packed)?;
-            writer.push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;
-        }
+            // Packed INT4 (2 weights per byte)
+            let q4 = quantize_int4_packed_with_clip_search(
+                &values,
+                int4_block_size,
+                config.int4_clip_search,
+            );
+            if let Some(writer) = writers[INT4].as_mut() {
+                writer.push(&q4.packed)?;
+                writer.push(&TensorData::from_f32("", vec![], &q4.scales).raw)?;
+            }
 
-        let (int8_channel, int8_channel_raw) = int8.pop().expect("two INT8 variants");
-        let (int8_tensor, int8_tensor_raw) = int8.pop().expect("two INT8 variants");
-        let recon: [Vec<f32>; 5] = [
-            values.clone(),
-            dequantize_fp16_bytes(&fp16),
-            int8_tensor,
-            int8_channel,
-            dequantize_int4_packed(&q4, int4_block_size),
-        ];
+            let (int8_channel, int8_channel_raw) = int8.pop().expect("two INT8 variants");
+            let (int8_tensor, int8_tensor_raw) = int8.pop().expect("two INT8 variants");
+            (
+                [
+                    values.clone(),
+                    fp16_recon,
+                    int8_tensor,
+                    int8_channel,
+                    dequantize_int4_packed(&q4, int4_block_size),
+                ],
+                Some((int8_tensor_raw, int8_channel_raw, q4.packed)),
+            )
+        };
         for (d, r) in drift.iter_mut().zip(recon.iter()) {
             d.add(&values, r);
         }
@@ -945,22 +1057,29 @@ fn run_crush_with_source(
             add_latency(&mut latency[FP32], || {
                 std::hint::black_box(values.iter().copied().sum::<f32>());
             });
-            for (variant, raw) in [
-                (INT8_TENSOR, &int8_tensor_raw),
-                (INT8_CHANNEL, &int8_channel_raw),
-            ] {
-                add_latency(&mut latency[variant], || {
-                    std::hint::black_box(raw.iter().map(|&b| (b as i8) as f32).sum::<f32>());
+            if let Some((int8_tensor_raw, int8_channel_raw, int4_packed)) = latency_raws {
+                for (variant, raw) in [
+                    (INT8_TENSOR, &int8_tensor_raw),
+                    (INT8_CHANNEL, &int8_channel_raw),
+                ] {
+                    add_latency(&mut latency[variant], || {
+                        std::hint::black_box(raw.iter().map(|&b| (b as i8) as f32).sum::<f32>());
+                    });
+                }
+                add_latency(&mut latency[INT4], || {
+                    let s: f32 = int4_packed
+                        .iter()
+                        .map(|&b| (((b & 0x0F) as i8) - 8) as f32)
+                        .sum();
+                    std::hint::black_box(s);
                 });
+            } else {
+                for variant in [INT8_TENSOR, INT8_CHANNEL, INT4] {
+                    add_latency(&mut latency[variant], || {
+                        std::hint::black_box(dequantize_fp16_bytes(&fp16).into_iter().sum::<f32>());
+                    });
+                }
             }
-            add_latency(&mut latency[INT4], || {
-                let s: f32 = q4
-                    .packed
-                    .iter()
-                    .map(|&b| (((b & 0x0F) as i8) - 8) as f32)
-                    .sum();
-                std::hint::black_box(s);
-            });
             continue;
         }
 
@@ -1083,6 +1202,8 @@ fn run_crush_with_source(
             source_label,
             backend: "rust-safetensors",
             int4_block_size: Some(int4_block_size),
+            keep_fp16_patterns,
+            fp16_kept_tensors,
             total_params,
             infos,
             variants,
@@ -1105,6 +1226,8 @@ struct RunSummary {
     source_label: String,
     backend: &'static str,
     int4_block_size: Option<usize>,
+    keep_fp16_patterns: Vec<String>,
+    fp16_kept_tensors: Vec<String>,
     total_params: usize,
     infos: Vec<TensorInfo>,
     /// The baseline comes first.
@@ -1127,6 +1250,8 @@ fn write_run_outputs(
         source_label,
         backend,
         int4_block_size,
+        keep_fp16_patterns,
+        fp16_kept_tensors,
         total_params,
         infos,
         variants,
@@ -1168,6 +1293,8 @@ fn write_run_outputs(
         backend: backend.to_string(),
         rayon_threads: Some(rayon::current_num_threads()),
         int4_block_size,
+        keep_fp16_patterns,
+        fp16_kept_tensors,
         tensor_count: infos.len(),
         total_params,
         recommended_variant: best.variant.clone(),
@@ -1206,10 +1333,24 @@ fn write_run_outputs(
             format_bytes_kb(result.best_size_kb),
             result.compression_ratio
         ),
+    ];
+    if !result.keep_fp16_patterns.is_empty() {
+        let noun = if result.fp16_kept_tensors.len() == 1 {
+            "tensor"
+        } else {
+            "tensors"
+        };
+        md.push(format!(
+            "- **Keep FP16:** `{}` ({} {noun} kept in `F16` for INT8/INT4)",
+            escape_md_code_cell(&result.keep_fp16_patterns.join(", ")),
+            result.fp16_kept_tensors.len()
+        ));
+    }
+    md.extend([
         String::new(),
         "| Variant | DType | Size | Saved | Cosine Sim | SQNR (dB) | RMSE | Max Diff | Flips | p50 (ms) |".to_string(),
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |".to_string(),
-    ];
+    ]);
     for v in &result.variants {
         let sqnr = v
             .sqnr_db
@@ -1260,6 +1401,9 @@ fn onnx_input(config: &CrushConfig) -> Option<&Path> {
 fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, String> {
     if config.int4_clip_search || config.int4_block_size != INT4_BLOCK_SIZE {
         return Err("INT4 options are not supported for .onnx input".into());
+    }
+    if !config.keep_fp16.is_empty() {
+        return Err("--keep-fp16 is not supported for .onnx input".into());
     }
     let model = onnx::read_model_file(path)?;
     let initializers = onnx::read_initializers(&model)?;
@@ -1385,6 +1529,8 @@ fn run_crush_onnx(config: &CrushConfig, path: &Path) -> Result<CrushResult, Stri
             source_label: normalize_path(path).display().to_string(),
             backend: "rust-onnx",
             int4_block_size: None,
+            keep_fp16_patterns: Vec::new(),
+            fp16_kept_tensors: Vec::new(),
             total_params,
             infos,
             variants,
@@ -1601,8 +1747,8 @@ pub fn run_gguf_export_with_types(
 #[cfg(test)]
 mod tests {
     use super::{
-        create_run_dir, format_bytes_kb, format_params, lexical_normalize, normalize_path,
-        write_new_file,
+        create_run_dir, format_bytes_kb, format_params, is_kept_fp16, lexical_normalize,
+        normalize_keep_fp16, normalize_path, parse_keep_fp16, write_new_file,
     };
     use std::fs;
     use std::path::Path;
@@ -1672,5 +1818,33 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"first");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_and_normalize_keep_fp16() {
+        assert_eq!(
+            parse_keep_fp16("Norm, head, NORM , embeddings").unwrap(),
+            vec!["norm", "head", "embeddings"]
+        );
+        assert!(parse_keep_fp16("").is_err());
+        assert!(parse_keep_fp16("   ").is_err());
+        assert!(parse_keep_fp16("norm,").is_err());
+        assert!(parse_keep_fp16("norm,,head").is_err());
+
+        assert_eq!(
+            normalize_keep_fp16(&["Norm, head".into(), "  ".into(), "HEAD,embeddings,".into(),]),
+            vec!["norm", "head", "embeddings"]
+        );
+        let patterns = vec!["norm".to_string(), "head".to_string()];
+        assert!(is_kept_fp16(
+            "model.layers.0.input_layernorm.weight",
+            &patterns
+        ));
+        assert!(is_kept_fp16("LM_HEAD.weight", &patterns));
+        assert!(!is_kept_fp16(
+            "model.layers.0.mlp.down_proj.weight",
+            &patterns
+        ));
+        assert!(!is_kept_fp16("head.weight", &[]));
     }
 }

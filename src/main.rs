@@ -14,9 +14,9 @@ use crushml::codegen::{
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{
-    format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, quantize_checkpoint, run_crush,
-    run_crush_mmap, run_gguf_export, run_gguf_export_with_types, validate_int4_block_size,
-    CrushConfig, INT4_BLOCK_SIZE,
+    format_bytes_kb, format_params, is_onnx_path, parse_gguf_types, parse_keep_fp16,
+    quantize_checkpoint, run_crush, run_crush_mmap, run_gguf_export, run_gguf_export_with_types,
+    validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
 };
 use crushml::hf::resolve_model_path;
 use crushml::quantize::{
@@ -119,6 +119,9 @@ enum Commands {
         /// Block size for packed INT4 quantization (power of two >= 8).
         #[arg(long, default_value_t = INT4_BLOCK_SIZE)]
         block_size: usize,
+        /// Comma-separated layer name patterns kept in FP16 for INT8/INT4 variants (e.g. norm,head,embeddings).
+        #[arg(long, value_name = "PATTERNS")]
+        keep_fp16: Option<String>,
         /// Run a built-in zero-setup quantization benchmark.
         #[arg(long)]
         demo: bool,
@@ -792,6 +795,7 @@ fn main() {
             min_sqnr,
             int4_clip_search,
             block_size,
+            keep_fp16,
             demo,
             threads,
             mmap,
@@ -854,6 +858,10 @@ fn main() {
                     eprintln!("Error: --block-size is only supported for the safetensors sweep");
                     process::exit(2);
                 }
+                if keep_fp16.is_some() {
+                    eprintln!("Error: --keep-fp16 is only supported for the safetensors sweep");
+                    process::exit(2);
+                }
 
                 match gguf_types.as_deref() {
                     Some(raw) => match parse_gguf_types(raw) {
@@ -880,12 +888,23 @@ fn main() {
                     }
                 }
             };
+            let parsed_keep_fp16 = match keep_fp16.as_deref() {
+                Some(raw) => match parse_keep_fp16(raw) {
+                    Ok(patterns) => patterns,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        process::exit(2);
+                    }
+                },
+                None => Vec::new(),
+            };
             let cfg = CrushConfig {
                 model_path,
                 output_dir: output,
                 max_cosine_drop: max_drop,
                 int4_clip_search,
                 int4_block_size: block_size,
+                keep_fp16: parsed_keep_fp16,
                 demo,
                 seed: 42,
             };
@@ -960,6 +979,18 @@ fn main() {
                 );
                 if let Some(count) = res.rayon_threads {
                     println!("Rayon threads: {count}");
+                }
+                if !res.keep_fp16_patterns.is_empty() {
+                    let noun = if res.fp16_kept_tensors.len() == 1 {
+                        "tensor"
+                    } else {
+                        "tensors"
+                    };
+                    println!(
+                        "Keep FP16: {} ({} {noun} kept in F16 for INT8/INT4)",
+                        res.keep_fp16_patterns.join(", "),
+                        res.fp16_kept_tensors.len()
+                    );
                 }
                 println!(
                     "{:<14} {:<10} {:>11} {:>8} {:>10} {:>10} {:>10} {:>8} {:>9}",
