@@ -211,6 +211,7 @@ crushml run model.safetensors --min-sqnr 30
 | `crushml inspect <MODEL_PATH> [--strict] [--json]` | Summarize checkpoint headers; optionally scan for non-finite values and empty tensors. |
 | `crushml diff [OPTIONS] <BASELINE> <CANDIDATE>` | Compare two `.safetensors` checkpoints or two `.onnx` models tensor by tensor. |
 | `crushml quantize <INPUT> --precision <PRECISION> -o <OUTPUT>` | Write one `.safetensors` file in `fp16`, `int8_tensor`, `int8_channel` or `int4_packed`. An existing output is never overwritten. |
+| `crushml dequant <INPUT> -o <OUTPUT> [--strip-metadata]` | Reconstruct F32 weights. Metadata is preserved by default; `--strip-metadata` drops only keys starting with `crushml_`. |
 | `crushml ui [OPTIONS] <RESULTS_FILE>` | Open an existing `results.json` from a previous run. |
 | `crushml help [COMMAND]` | List commands or show help for one command. |
 
