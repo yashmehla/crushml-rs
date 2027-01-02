@@ -4,6 +4,80 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::engine::{run_gguf_export, CrushConfig};
+use crushml::gguf_reader::{read_gguf, GgufType};
+
+#[test]
+fn gguf_selected_types_round_trip_in_requested_order() {
+    let dir = temp_output_dir("selected");
+    let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+        .args([
+            "run",
+            "--demo",
+            "--format",
+            "gguf",
+            "--gguf-types",
+            "q8_1,q4_1",
+            "--json",
+            "--output",
+        ])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let artifacts = result["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 2);
+    for (item, (name, kind, threshold)) in artifacts.iter().zip([
+        ("Q8_1", GgufType::Q8_1, 0.99),
+        ("Q4_1", GgufType::Q4_1, 0.9),
+    ]) {
+        assert_eq!(item["quantization"], name);
+        let path = PathBuf::from(item["path"].as_str().unwrap());
+        assert!(path.ends_with(format!("model_{}.gguf", name.to_lowercase())));
+        let gguf = read_gguf(&path).unwrap();
+        let weights = gguf
+            .tensors
+            .iter()
+            .find(|t| t.dtype == kind)
+            .expect("selected encoding");
+        let decoded = weights.to_f32().unwrap();
+        assert!(!decoded.is_empty() && decoded.iter().all(|x| x.is_finite()));
+        let cosine = item["cosine_similarity"].as_f64().unwrap();
+        let diff = item["max_abs_diff"].as_f64().unwrap();
+        assert!(cosine > threshold && cosine <= 1.0);
+        assert!(diff.is_finite() && diff > 0.0);
+    }
+    assert!(
+        artifacts[0]["max_abs_diff"].as_f64().unwrap()
+            < artifacts[1]["max_abs_diff"].as_f64().unwrap()
+    );
+}
+
+#[test]
+fn invalid_gguf_selectors_do_not_create_artifacts() {
+    for types in ["q4_1,unknown", "q4_0,,q8_1", "q4_1,q4_1", ""] {
+        let dir = temp_output_dir("invalid");
+        let output = Command::new(env!("CARGO_BIN_EXE_crushml"))
+            .args([
+                "run",
+                "--demo",
+                "--format",
+                "gguf",
+                "--gguf-types",
+                types,
+                "--output",
+            ])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "accepted {types:?}");
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
+    }
+}
 
 fn temp_output_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()

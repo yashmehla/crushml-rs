@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::codegen::{generate_rust_snippet, generate_ts_web_snippet};
+use crate::gguf::{write_gguf, GgufQuantization};
 use crate::quantize::{
     dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8, max_abs_diff,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int4_packed_with_clip_search,
@@ -1149,9 +1150,83 @@ pub struct GgufExportResult {
     pub artifacts: Vec<GgufArtifact>,
 }
 
+const DEFAULT_GGUF_QUANTIZATIONS: [GgufQuantization; 2] =
+    [GgufQuantization::Q4_0, GgufQuantization::Q8_0];
+
+fn gguf_quantization_spec(quantization: GgufQuantization) -> (&'static str, &'static str) {
+    match quantization {
+        GgufQuantization::Q4_0 => ("model_q4_0.gguf", "Q4_0"),
+        GgufQuantization::Q4_1 => ("model_q4_1.gguf", "Q4_1"),
+        GgufQuantization::Q8_0 => ("model_q8_0.gguf", "Q8_0"),
+        GgufQuantization::Q8_1 => ("model_q8_1.gguf", "Q8_1"),
+    }
+}
+
+fn validate_gguf_quantizations(quantizations: &[GgufQuantization]) -> Result<(), String> {
+    if quantizations.is_empty() {
+        return Err("At least one GGUF quantization type must be selected".into());
+    }
+    for (idx, &quantization) in quantizations.iter().enumerate() {
+        if quantizations[..idx].contains(&quantization) {
+            let (_, label) = gguf_quantization_spec(quantization);
+            return Err(format!(
+                "Duplicate GGUF type '{}'",
+                label.to_ascii_lowercase()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a comma-separated list of GGUF quantization types (`q4_0`, `q4_1`, `q8_0`, `q8_1`).
+///
+/// Preserves the caller's explicit order and rejects empty input, empty entries, unknown
+/// type names, and duplicates.
+pub fn parse_gguf_types(raw: &str) -> Result<Vec<GgufQuantization>, String> {
+    if raw.trim().is_empty() {
+        return Err("--gguf-types must not be empty; expected q4_0, q4_1, q8_0, q8_1".into());
+    }
+
+    let mut selected = Vec::new();
+    for item in raw.split(',') {
+        let token = item.trim();
+        if token.is_empty() {
+            return Err("--gguf-types contains an empty entry".into());
+        }
+        let quantization = match token {
+            "q4_0" => GgufQuantization::Q4_0,
+            "q4_1" => GgufQuantization::Q4_1,
+            "q8_0" => GgufQuantization::Q8_0,
+            "q8_1" => GgufQuantization::Q8_1,
+            other => {
+                return Err(format!(
+                    "Invalid GGUF type '{other}'; expected one of: q4_0, q4_1, q8_0, q8_1"
+                ));
+            }
+        };
+        selected.push(quantization);
+    }
+
+    validate_gguf_quantizations(&selected)?;
+    Ok(selected)
+}
+
 /// Export Q4_0 and Q8_0 GGUF tensor containers.
 pub fn run_gguf_export(config: &CrushConfig) -> Result<GgufExportResult, String> {
-    use crate::gguf::{write_gguf, GgufQuantization};
+    run_gguf_export_with_types(config, &DEFAULT_GGUF_QUANTIZATIONS)
+}
+
+/// Export GGUF tensor containers for an explicit subset and order of quantization types.
+///
+/// Rejects empty or duplicate selections before reading inputs or creating output files,
+/// and computes per-artifact `cosine_similarity` and `max_abs_diff`. `Q8_1` is an
+/// intermediate GGML dot-product format (not a standard stored model weight format), and
+/// exported files are tensor containers rather than inference-ready models.
+pub fn run_gguf_export_with_types(
+    config: &CrushConfig,
+    quantizations: &[GgufQuantization],
+) -> Result<GgufExportResult, String> {
+    validate_gguf_quantizations(quantizations)?;
 
     let (source_model, tensors) = if config.demo {
         (
@@ -1186,12 +1261,10 @@ pub fn run_gguf_export(config: &CrushConfig) -> Result<GgufExportResult, String>
     fs::create_dir(&run_dir).map_err(|error| error.to_string())?;
 
     let export = (|| {
-        let mut artifacts = Vec::new();
+        let mut artifacts = Vec::with_capacity(quantizations.len());
 
-        for (filename, name, quantization) in [
-            ("model_q4_0.gguf", "Q4_0", GgufQuantization::Q4_0),
-            ("model_q8_0.gguf", "Q8_0", GgufQuantization::Q8_0),
-        ] {
+        for &quantization in quantizations {
+            let (filename, name) = gguf_quantization_spec(quantization);
             let path = run_dir.join(filename);
             let size_bytes = write_gguf(&path, &tensors, quantization)?;
             let (cosine_similarity, max_abs_diff) = gguf_artifact_fidelity(&path, &tensors)?;

@@ -11,8 +11,9 @@ use crushml::codegen::{
 use crushml::dequant::{dequantize_safetensors, DEFAULT_INT4_BLOCK_SIZE};
 use crushml::diff::{diff_checkpoints, TensorDiff};
 use crushml::engine::{
-    format_bytes_kb, format_params, quantize_checkpoint, run_crush, run_crush_mmap,
-    run_gguf_export, validate_int4_block_size, CrushConfig, INT4_BLOCK_SIZE,
+    format_bytes_kb, format_params, parse_gguf_types, quantize_checkpoint, run_crush,
+    run_crush_mmap, run_gguf_export, run_gguf_export_with_types, validate_int4_block_size,
+    CrushConfig, INT4_BLOCK_SIZE,
 };
 use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
@@ -95,6 +96,9 @@ enum Commands {
         /// Output artifact format.
         #[arg(long, value_enum, default_value = "safetensors")]
         format: ExportFormat,
+        /// Comma-separated GGUF quantization types to export (q4_0, q4_1, q8_0, q8_1; requires --format gguf).
+        #[arg(long, value_name = "TYPES")]
+        gguf_types: Option<String>,
         /// Maximum allowed cosine similarity drop when auto-selecting the winner.
         #[arg(long, default_value_t = 0.015)]
         max_drop: f64,
@@ -599,6 +603,7 @@ fn main() {
             model_path,
             output,
             format,
+            gguf_types,
             max_drop,
             int4_clip_search,
             block_size,
@@ -611,6 +616,10 @@ fn main() {
             ui,
             port,
         } => {
+            if format != ExportFormat::Gguf && gguf_types.is_some() {
+                eprintln!("Error: --gguf-types is only supported with --format gguf");
+                process::exit(2);
+            }
             if demo && mmap {
                 eprintln!("Error: --mmap cannot be used with --demo");
                 process::exit(2);
@@ -666,7 +675,22 @@ fn main() {
                     process::exit(2);
                 }
 
-                let result = match run_gguf_export(&cfg) {
+                let selected_gguf_types = match gguf_types.as_deref() {
+                    Some(raw) => match parse_gguf_types(raw) {
+                        Ok(types) => Some(types),
+                        Err(error) => {
+                            eprintln!("Error: {error}");
+                            process::exit(2);
+                        }
+                    },
+                    None => None,
+                };
+
+                let result = match selected_gguf_types.as_deref() {
+                    Some(types) => run_gguf_export_with_types(&cfg, types),
+                    None => run_gguf_export(&cfg),
+                };
+                let result = match result {
                     Ok(result) => result,
                     Err(error) => {
                         eprintln!("Error: {error}");
