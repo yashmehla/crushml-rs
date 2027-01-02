@@ -18,6 +18,7 @@ use crushml::quantize::{
     active_simd_backend, dequantize_fp16_bytes, dequantize_int4_packed, dequantize_int8,
     quantize_fp16_bytes, quantize_int4_packed, quantize_int8_symmetric,
 };
+use crushml::safetensors::{inspect_safetensors, CheckpointSummary};
 use crushml::server::{serve_dashboard, serve_dashboard_with_output};
 
 #[derive(Parser)]
@@ -158,6 +159,14 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Summarize tensor shapes, dtypes, parameter counts, and sizes without reading weights.
+    Inspect {
+        /// Path to a .safetensors file, a sharded checkpoint directory, or its .index.json.
+        model_path: PathBuf,
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare two .safetensors checkpoints tensor by tensor.
     Diff {
         /// Original .safetensors checkpoint.
@@ -223,6 +232,78 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn format_params_u64(params: u64) -> String {
+    if let Ok(p) = usize::try_from(params) {
+        format_params(p)
+    } else {
+        format!("{:.2}B", params as f64 / 1_000_000_000.0)
+    }
+}
+
+fn format_shape(shape: &[usize]) -> String {
+    let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
+    format!("[{}]", dims.join(", "))
+}
+
+fn print_inspect_text(model_path: &Path, summary: &CheckpointSummary) {
+    println!("crushml inspect — {}", model_path.display());
+    println!(
+        "Tensors: {} | Params: {} ({}) | Size: {} ({} bytes)",
+        summary.tensor_count,
+        format_params_u64(summary.total_params),
+        summary.total_params,
+        format_bytes_kb(summary.total_bytes as f64 / 1024.0),
+        summary.total_bytes
+    );
+
+    println!();
+    println!("By dtype:");
+    if summary.dtype_totals.is_empty() {
+        println!("  (none)");
+    } else {
+        println!(
+            "{:<12} {:>8} {:>12} {:>14}",
+            "DType", "Tensors", "Params", "Size"
+        );
+        println!("{}", "-".repeat(49));
+        for entry in &summary.dtype_totals {
+            println!(
+                "{:<12} {:>8} {:>12} {:>14}",
+                entry.dtype,
+                entry.tensor_count,
+                format_params_u64(entry.params),
+                format_bytes_kb(entry.bytes as f64 / 1024.0),
+            );
+        }
+    }
+
+    println!();
+    println!(
+        "Top largest tensors ({} of {}):",
+        summary.top_tensors.len(),
+        summary.tensor_count
+    );
+    if summary.top_tensors.is_empty() {
+        println!("  (none)");
+    } else {
+        println!(
+            "{:<32} {:<8} {:<18} {:>12} {:>14}",
+            "Tensor", "DType", "Shape", "Params", "Size"
+        );
+        println!("{}", "-".repeat(88));
+        for tensor in &summary.top_tensors {
+            println!(
+                "{:<32} {:<8} {:<18} {:>12} {:>14}",
+                tensor.name,
+                tensor.dtype,
+                format_shape(&tensor.shape),
+                format_params_u64(tensor.params),
+                format_bytes_kb(tensor.bytes as f64 / 1024.0),
+            );
+        }
+    }
 }
 
 fn parse_min_cosine(value: &str) -> Result<f64, String> {
@@ -826,6 +907,20 @@ fn main() {
                 process::exit(1);
             }
         },
+        Commands::Inspect { model_path, json } => {
+            let summary = inspect_safetensors(&model_path).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            });
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).expect("serialize inspect summary")
+                );
+            } else {
+                print_inspect_text(&model_path, &summary);
+            }
+        }
         Commands::Diff {
             baseline,
             candidate,

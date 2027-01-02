@@ -3160,3 +3160,142 @@ fn test_safetensors_rejects_overlapping_offsets_and_allows_adjacent_empty() {
     assert_eq!(stream.tensors.len(), 3);
     assert_eq!(mmap.tensors.len(), 3);
 }
+
+#[test]
+fn test_cli_inspect_json_text_and_errors() {
+    let dir = TempDir::new("crushml_cli_inspect");
+    let model = dir.path().join("model.safetensors");
+    let tensors = [
+        TensorData::from_f32("big_f32", vec![4, 8], &vec![0.5; 32]), // 128 B
+        TensorData {
+            name: "mid_bf16".into(),
+            dtype: DType::BF16,
+            shape: vec![4, 6],
+            raw: vec![0u8; 48], // 48 B
+        },
+        TensorData {
+            name: "mid_i64".into(),
+            dtype: DType::I64,
+            shape: vec![5],
+            raw: vec![0u8; 40], // 40 B
+        },
+        TensorData {
+            name: "f16_a".into(),
+            dtype: DType::F16,
+            shape: vec![16],
+            raw: vec![0u8; 32], // 32 B
+        },
+        TensorData::from_f32("f32_b", vec![7], &vec![1.0; 7]), // 28 B
+        TensorData::from_f32("f32_c", vec![6], &vec![1.0; 6]), // 24 B
+        TensorData::from_f32("f32_d", vec![5], &vec![1.0; 5]), // 20 B
+        TensorData::from_f32("f32_e", vec![4], &vec![1.0; 4]), // 16 B
+        TensorData::from_f32("f32_f", vec![3], &vec![1.0; 3]), // 12 B
+        TensorData::from_f32("f32_g", vec![2], &vec![1.0; 2]), // 8 B
+        TensorData::from_f32("tiny_scalar", vec![], &[1.0]),  // 4 B
+        TensorData::from_f32("empty_tensor", vec![0], &[]),   // 0 B
+    ];
+    write_safetensors(&model, &tensors, None).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_crushml");
+    let json_out = Command::new(bin)
+        .args(["inspect"])
+        .arg(&model)
+        .arg("--json")
+        .output()
+        .expect("run crushml inspect --json");
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(json_out.stderr.is_empty());
+
+    let summary: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("stdout must contain valid JSON");
+    assert_eq!(summary["tensor_count"], 12);
+    assert_eq!(summary["total_params"], 32 + 24 + 5 + 16 + 7 + 6 + 5 + 4 + 3 + 2 + 1);
+    assert_eq!(summary["total_bytes"], 128 + 48 + 40 + 32 + 28 + 24 + 20 + 16 + 12 + 8 + 4);
+
+    let dtypes = summary["dtype_totals"].as_array().unwrap();
+    assert_eq!(dtypes.len(), 4);
+    assert_eq!(dtypes[0]["dtype"], "F32");
+    assert_eq!(dtypes[0]["tensor_count"], 9);
+    assert_eq!(dtypes[0]["bytes"], 128 + 28 + 24 + 20 + 16 + 12 + 8 + 4);
+    assert_eq!(dtypes[1]["dtype"], "BF16");
+    assert_eq!(dtypes[1]["tensor_count"], 1);
+    assert_eq!(dtypes[1]["bytes"], 48);
+    assert_eq!(dtypes[2]["dtype"], "I64");
+    assert_eq!(dtypes[2]["tensor_count"], 1);
+    assert_eq!(dtypes[2]["bytes"], 40);
+    assert_eq!(dtypes[3]["dtype"], "F16");
+    assert_eq!(dtypes[3]["tensor_count"], 1);
+    assert_eq!(dtypes[3]["bytes"], 32);
+
+    let top = summary["top_tensors"].as_array().unwrap();
+    assert_eq!(top.len(), 10);
+    assert_eq!(top[0]["name"], "big_f32");
+    assert_eq!(top[0]["shape"], serde_json::json!([4, 8]));
+    assert_eq!(top[0]["bytes"], 128);
+    assert_eq!(top[9]["name"], "f32_g");
+    assert_eq!(top[9]["bytes"], 8);
+    for pair in top.windows(2) {
+        assert!(pair[0]["bytes"].as_u64().unwrap() >= pair[1]["bytes"].as_u64().unwrap());
+    }
+
+    let text_out = Command::new(bin)
+        .args(["inspect"])
+        .arg(&model)
+        .output()
+        .expect("run crushml inspect");
+    assert!(
+        text_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(stdout.contains("Tensors: 12"));
+    assert!(stdout.contains("By dtype:"));
+    for expected in ["F32", "BF16", "I64", "F16", "big_f32", "mid_bf16", "mid_i64"] {
+        assert!(stdout.contains(expected), "missing {expected} in:\n{stdout}");
+    }
+    assert!(!stdout.contains("tiny_scalar"));
+    assert!(!stdout.contains("empty_tensor"));
+
+    let empty = dir.path().join("empty.safetensors");
+    write_safetensors(&empty, &[], None).unwrap();
+    let empty_out = Command::new(bin)
+        .args(["inspect"])
+        .arg(&empty)
+        .arg("--json")
+        .output()
+        .expect("run crushml inspect on empty checkpoint");
+    assert!(empty_out.status.success());
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert_eq!(empty_json["tensor_count"], 0);
+    assert_eq!(empty_json["total_params"], 0);
+    assert_eq!(empty_json["total_bytes"], 0);
+    assert_eq!(empty_json["dtype_totals"], serde_json::json!([]));
+    assert_eq!(empty_json["top_tensors"], serde_json::json!([]));
+
+    let missing = Command::new(bin)
+        .args(["inspect"])
+        .arg(dir.path().join("does_not_exist.safetensors"))
+        .output()
+        .expect("run crushml inspect on missing file");
+    assert!(!missing.status.success());
+    assert!(!missing.stderr.is_empty());
+
+    let bad = dir.path().join("bad.safetensors");
+    write_raw_safetensors(
+        &bad,
+        r#"{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    let bad_out = Command::new(bin)
+        .args(["inspect"])
+        .arg(&bad)
+        .output()
+        .expect("run crushml inspect on malformed file");
+    assert!(!bad_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("Shape byte count mismatch"));
+}

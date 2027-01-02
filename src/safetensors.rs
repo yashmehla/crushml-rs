@@ -847,6 +847,112 @@ pub fn write_safetensors(
     writer.finish()
 }
 
+/// Default number of largest tensors returned by [`inspect_safetensors`].
+pub const DEFAULT_INSPECT_TOP_TENSORS: usize = 10;
+
+/// Aggregate tensor count, parameters, and byte footprint for one data type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DTypeSummary {
+    pub dtype: String,
+    pub tensor_count: usize,
+    pub params: u64,
+    pub bytes: u64,
+}
+
+/// Header-only summary for a single tensor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectedTensor {
+    pub name: String,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub params: u64,
+    pub bytes: u64,
+}
+
+/// Header-only summary of a `.safetensors` file or sharded checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub tensor_count: usize,
+    pub total_params: u64,
+    pub total_bytes: u64,
+    pub dtype_totals: Vec<DTypeSummary>,
+    pub top_tensors: Vec<InspectedTensor>,
+}
+
+/// Inspect checkpoint metadata and tensor headers without reading weight payloads.
+pub fn inspect_safetensors(path: &Path) -> Result<CheckpointSummary, String> {
+    let reader = CheckpointReader::open(path)?;
+    let mut total_params = 0u64;
+    let mut total_bytes = 0u64;
+    let mut by_dtype: BTreeMap<&'static str, (usize, u64, u64)> = BTreeMap::new();
+    let mut tensors = Vec::with_capacity(reader.tensors.len());
+
+    for info in &reader.tensors {
+        let params = info
+            .shape
+            .iter()
+            .try_fold(1u64, |acc, &dim| {
+                u64::try_from(dim).ok().and_then(|d| acc.checked_mul(d))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Shape overflow for tensor '{}': {:?}",
+                    info.name, info.shape
+                )
+            })?;
+        let bytes = u64::try_from(info.byte_len)
+            .map_err(|_| format!("Byte length overflow for tensor '{}'", info.name))?;
+        total_params = total_params
+            .checked_add(params)
+            .ok_or_else(|| "Total parameter count overflow".to_string())?;
+        total_bytes = total_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| "Total byte count overflow".to_string())?;
+
+        let dtype_str = info.dtype.as_str();
+        let entry = by_dtype.entry(dtype_str).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 = entry
+            .1
+            .checked_add(params)
+            .ok_or_else(|| format!("Parameter count overflow for dtype '{dtype_str}'"))?;
+        entry.2 = entry
+            .2
+            .checked_add(bytes)
+            .ok_or_else(|| format!("Byte count overflow for dtype '{dtype_str}'"))?;
+
+        tensors.push(InspectedTensor {
+            name: info.name.clone(),
+            dtype: dtype_str.to_string(),
+            shape: info.shape.clone(),
+            params,
+            bytes,
+        });
+    }
+
+    let mut dtype_totals: Vec<DTypeSummary> = by_dtype
+        .into_iter()
+        .map(|(dtype, (tensor_count, params, bytes))| DTypeSummary {
+            dtype: dtype.to_string(),
+            tensor_count,
+            params,
+            bytes,
+        })
+        .collect();
+    dtype_totals.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.dtype.cmp(&b.dtype)));
+
+    tensors.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    tensors.truncate(DEFAULT_INSPECT_TOP_TENSORS);
+
+    Ok(CheckpointSummary {
+        tensor_count: reader.tensors.len(),
+        total_params,
+        total_bytes,
+        dtype_totals,
+        top_tensors: tensors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SafetensorsWriter, TensorInfo};
