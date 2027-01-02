@@ -427,6 +427,30 @@ fn nesting_is_limited() {
 }
 
 #[test]
+fn a_long_output_name_does_not_multiply() {
+    // 1 MB of names would become 20 GB if each of the small tensors repeated them.
+    let small = constant("s", &tensor("", 7, &[0], bytes(9, &[])));
+    let branch = graph(&vec![small; 20_000], &[], "s");
+    let output = "y".repeat(1 << 20);
+    let many_tensors = model_with(17, &[if_node(&output, &branch, &branch)], &[], &[]);
+    // The same through the name of an attribute with many graphs.
+    let graphs = bytes(11, &[]).repeat(20_000);
+    let list = bytes(5, &[bytes(1, output.as_bytes()), graphs].concat());
+    let many_graphs = model_with(
+        17,
+        &[[node("Custom", &[], "y", &[]), list].concat()],
+        &[],
+        &[],
+    );
+    for model in [many_tensors, many_graphs] {
+        let error = read_tensors(&model).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
+        assert!(read_weights(&model).is_err());
+        assert!(quantize_model(&model, Precision::Fp16).is_err());
+    }
+}
+
+#[test]
 fn damaged_subgraphs_are_rejected_without_panicking() {
     let original = nested_ifs();
     let quantized = quantize_model(&original, Precision::Int8Channel).unwrap();

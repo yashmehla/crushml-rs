@@ -480,7 +480,19 @@ struct Node<'a> {
     /// The tensor in the `value` attribute.
     value: Option<&'a [u8]>,
     /// Graphs in the attributes, each with a label that is unique in this node.
-    graphs: Vec<(String, &'a [u8])>,
+    graphs: Vec<(Label<'a>, &'a [u8])>,
+}
+
+/// An attribute name, with the position in the list for an attribute with several graphs.
+struct Label<'a>(&'a str, Option<usize>);
+
+impl std::fmt::Display for Label<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.1 {
+            Some(i) => write!(f, "{}[{i}]", self.0),
+            None => f.write_str(self.0),
+        }
+    }
 }
 
 fn parse_node(buf: &[u8]) -> Result<Node<'_>, String> {
@@ -521,9 +533,9 @@ fn parse_node(buf: &[u8]) -> Result<Node<'_>, String> {
                 for a in &attribute {
                     match a.number {
                         5 if key == "value" => node.value = Some(a.bytes()?),
-                        6 => node.graphs.push((key.to_string(), a.bytes()?)),
+                        6 => node.graphs.push((Label(key, None), a.bytes()?)),
                         11 => {
-                            node.graphs.push((format!("{key}[{listed}]"), a.bytes()?));
+                            node.graphs.push((Label(key, Some(listed)), a.bytes()?));
                             listed += 1;
                         }
                         _ => {}
@@ -584,10 +596,24 @@ struct Scope<'a> {
     reads: HashMap<&'a str, usize>,
 }
 
+/// Bytes that prefixes may add to the names in a model, far more than a real one needs.
+/// Every name in a subgraph repeats the prefix, so a long one in a small file could
+/// otherwise take up a lot of memory.
+const MAX_PREFIX_BYTES: usize = 64 << 20;
+
+fn spend_prefix(budget: &mut usize, len: usize, names: usize) -> Result<(), String> {
+    *budget = len
+        .checked_mul(names)
+        .and_then(|bytes| budget.checked_sub(bytes))
+        .ok_or_else(|| "The names of nested graphs are too long".to_string())?;
+    Ok(())
+}
+
 /// The main graph, followed by all nested ones.
 fn read_scopes<'a>(graph: &[Field<'a>]) -> Result<Vec<Scope<'a>>, String> {
     let mut scopes = Vec::new();
-    add_scopes(graph, String::new(), 1, &mut scopes)?;
+    let mut budget = MAX_PREFIX_BYTES;
+    add_scopes(graph, String::new(), 1, &mut budget, &mut scopes)?;
     let mut names = HashSet::new();
     for scope in &scopes {
         for s in &scope.stored {
@@ -606,6 +632,7 @@ fn add_scopes<'a>(
     graph: &[Field<'a>],
     prefix: String,
     depth: usize,
+    budget: &mut usize,
     scopes: &mut Vec<Scope<'a>>,
 ) -> Result<HashMap<&'a str, usize>, String> {
     let mut stored = Vec::new();
@@ -635,11 +662,15 @@ fn add_scopes<'a>(
         }
     }
 
+    // Stored tensors and node outputs are the names that can be reported.
+    spend_prefix(budget, prefix.len(), stored.len() + nodes.len())?;
     let mut children = Vec::new();
     for node in &mut nodes {
         let output = node.outputs.iter().find(|o| !o.is_empty());
         for (label, bytes) in std::mem::take(&mut node.graphs) {
-            let prefix = format!("{prefix}{}:{label}:", output.unwrap_or(&""));
+            let output = output.unwrap_or(&"");
+            spend_prefix(budget, prefix.len() + output.len() + label.0.len(), 1)?;
+            let prefix = format!("{prefix}{output}:{label}:");
             children.push((prefix, bytes));
         }
     }
@@ -653,7 +684,7 @@ fn add_scopes<'a>(
         reads: HashMap::new(),
     });
     for (prefix, bytes) in children {
-        for (name, n) in add_scopes(&parse(bytes)?, prefix, nested(depth)?, scopes)? {
+        for (name, n) in add_scopes(&parse(bytes)?, prefix, nested(depth)?, budget, scopes)? {
             *reads.entry(name).or_insert(0) += n;
         }
     }
